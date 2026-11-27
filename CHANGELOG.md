@@ -27,6 +27,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The interpreter runs a little-endian CPU on the Indy and Indigo2 when the
   CPU-config EEROM asks for one. Big-endian guests are unchanged. `jitv2`
   falls back to the interpreter for it.
+- A snapshot of a little-endian Indy restores little-endian.
 
 ### IndyCam
 
