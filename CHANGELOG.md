@@ -33,6 +33,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   byte swap on the PBUS little-endian bit is replaced by the same rule.
 - A keyboard Reset leaves PS/2 scanning on, as a real keyboard does until a
   Disable, so a driver that never sends Enable gets keys.
+- The monitor's `ps2 key` presses Delete and Tab, for Ctrl+Alt+Delete and
+  Ctrl+Tab.
 - `prom_patch` (`--prom-patch`) stores a short list of words into the Indy or
   Indigo2 PROM image at load, so a little-endian program can start under the
   stock PROM. The file names the blake3 of the image it is for, which iris now
