@@ -4306,6 +4306,15 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         }
     }
 
+    /// An unaligned load or store accesses its aligned unit, but a fault reports the
+    /// effective address in BadVAddr, as the R4000 does.
+    fn finish_unaligned(&mut self, status: ExecStatus, virt_addr: u64) -> ExecStatus {
+        if status & EXEC_IS_EXCEPTION != 0 && status & EXEC_IS_CACHE_ERR == 0 {
+            self.core.cp0_badvaddr = virt_addr;
+        }
+        self.finish_status(status)
+    }
+
     /// `fetchverify`, interpreter half: compare the cached decoded word
     /// against what memory holds at `pc`.
     ///
@@ -7177,7 +7186,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, result as i32 as i64 as u64);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7223,7 +7232,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, value);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7249,7 +7258,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let half      = (virt_addr & 4) as usize; // 0 = upper dword half, 4 = lower
         let dw_shift  = (if LE { half } else { 4 - half }) << 3; // a little-endian word at 0 is the lower half
         let status = self.write_data64_masked(aligned8, (word_val as u64) << dw_shift, (word_mask as u64) << dw_shift);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
     // SWR - Store Word Right
@@ -7274,7 +7283,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let half      = (virt_addr & 4) as usize; // 0 = upper dword half, 4 = lower
         let dw_shift  = (if LE { half } else { 4 - half }) << 3;
         let status = self.write_data64_masked(aligned8, (word_val as u64) << dw_shift, (word_mask as u64) << dw_shift);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
     // LDL - Load Doubleword Left (MIPS III)
@@ -7303,7 +7312,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, result);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7333,7 +7342,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, result);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7354,7 +7363,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let value = rt_val >> shift;
 
         let status = self.write_data64_masked(aligned_addr, value, mask);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
     // SDR - Store Doubleword Right (MIPS III)
@@ -7374,7 +7383,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let value = rt_val << shift;
 
         let status = self.write_data64_masked(aligned_addr, value, mask);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
 

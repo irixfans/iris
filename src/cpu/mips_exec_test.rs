@@ -7869,6 +7869,28 @@ mod tests {
         assert_eq!((exec.core.read_gpr(1), exec.core.read_gpr(2)), (5, 7));
     }
 
+    /// An unaligned load or store that misses the TLB reports its effective address, in
+    /// either byte order: NT's TLB miss handler compares the two.
+    #[test]
+    fn unaligned_faults_report_the_effective_address() {
+        use crate::cpu::mips_tlb::MipsTlb;
+        std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
+            for big_endian in [true, false] {
+                let (mut exec, _mem) = create_executor_with_tlb(MipsTlb::default());
+                exec.latch_byte_order(big_endian);
+                exec.core.cp0_status &= !crate::cpu::mips_core::STATUS_ERL;
+                for op in [OP_LWL, OP_LWR, OP_SWL, OP_SWR, OP_LDL, OP_LDR, OP_SDL, OP_SDR] {
+                    exec.core.cp0_status &= !crate::cpu::mips_core::STATUS_EXL;
+                    exec.resync_privilege_state();
+                    exec.core.write_gpr(2, 0x0043_0fec);
+                    let st = exec.exec(make_i(op, 2, 1, 23));
+                    assert_ne!(st & EXEC_IS_EXCEPTION, 0, "{op:#x} misses the TLB");
+                    assert_eq!(exec.core.cp0_badvaddr, 0x0043_1003, "{op:#x} big-endian {big_endian}");
+                }
+            }
+        }).unwrap().join().unwrap();
+    }
+
     /// BadVAddr is the address the program used, not the lane it maps to.
     #[test]
     fn little_endian_faults_report_the_original_address() {
