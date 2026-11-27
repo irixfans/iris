@@ -683,6 +683,13 @@ known). Byte and halfword accesses to the MC are logged, read as zero and
 dropped, since what the MC does with them is unknown. Doublewords read as
 the register in both halves and write it twice, as before.
 
+With CPUCTRL0 `LITTLE` set the MC steers a CPU's byte, halfword and word
+accesses to HPC3 and its devices, the boot PROM and the GIO slots onto the other
+word of the doubleword. Words then read at their own address, a byte at the
+word's low end, and the PROM's instruction words the same in either order. A
+doubleword access has its halves swapped (inferred) and says so once. IRIX
+never sets the bit, so nothing changes for it.
+
 ## Configuration file (`iris.toml`)
 
 `iris.toml` is read from the current working directory on startup (override

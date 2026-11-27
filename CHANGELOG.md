@@ -21,6 +21,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 - An MC register access at the wrong word address now sets the MC's CPU error
   registers and, for a read, takes a bus error. Byte and halfword accesses to
   the MC no longer abort iris.
+- With the MC's little-endian bit set, accesses to HPC3, the PROM and the GIO
+  slots are steered as the hardware does, so a little-endian CPU sees device
+  registers and PROM words where it expects them.
 
 ### IndyCam
 
