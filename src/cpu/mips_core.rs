@@ -2337,6 +2337,10 @@ impl MipsCore {
             12 => {
                 let old = self.cp0_status;
                 self.cp0_status = value as u32;
+                if (old ^ self.cp0_status) & STATUS_RE != 0 && self.cp0_status & STATUS_RE != 0 {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| eprintln!("MIPS: Status.RE (user-mode reverse endian) is not modelled"));
+                }
                 // Status.DE gates cache error exceptions. A diagnostic that
                 // means to provoke one has to clear it first, so a DE
                 // transition is the guest announcing its intent.

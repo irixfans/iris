@@ -690,6 +690,16 @@ word's low end, and the PROM's instruction words the same in either order. A
 doubleword access has its halves swapped (inferred) and says so once. IRIX
 never sets the bit, so nothing changes for it.
 
+A little-endian CPU (the EEROM's EndBit clear, applied at power-on and by
+`WR_ST`) keeps memory in doubleword lanes: a byte at address A is the byte
+a big-endian CPU finds at A xor 7, a halfword at A xor 6, a word at A xor 4, a
+doubleword at A. That is inferred from the R4x00 lane rule and the MC's and MUX
+descriptions, which show no swap, and is not observed on hardware. Loads,
+stores, the unaligned forms, `LL`/`SC`, `LWC1`/`SWC1` and instruction fetch
+all follow it; `BadVAddr` is the address the program used. Status.RE is not
+modelled and says so once. With `jitv2` a little-endian CPU runs on the
+interpreter.
+
 ## Configuration file (`iris.toml`)
 
 `iris.toml` is read from the current working directory on startup (override
