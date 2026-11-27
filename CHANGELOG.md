@@ -15,6 +15,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
+- `prom_patch` (`--prom-patch`) stores a short list of words into the Indy or
+  Indigo2 PROM image at load, so a little-endian program can start under the
+  stock PROM. The file names the blake3 of the image it is for, which iris now
+  prints when it loads a PROM, and any other image is refused.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 
