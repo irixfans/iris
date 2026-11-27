@@ -700,6 +700,19 @@ all follow it; `BadVAddr` is the address the program used. Status.RE is not
 modelled and says so once. With `jitv2` a little-endian CPU runs on the
 interpreter.
 
+A PROM patch (`prom_patch`, `--prom-patch`) is a stopgap until a little-endian PROM
+rebuild boots, which loads through `prom` as any PROM does and will replace it. The
+file lists words for image offsets and names the image they are for, by the blake3 that
+iris prints when it loads a PROM. An image that hashes differently is refused whole.
+Offsets must be word aligned, listed once and inside the image; the file holds only
+words its author wrote:
+
+```
+# comments and blank lines are ignored
+prom-blake3 <blake3 of the unpatched image, 64 hex digits>
+<image offset, hex> <big-endian word, hex>
+```
+
 ## Configuration file (`iris.toml`)
 
 `iris.toml` is read from the current working directory on startup (override
@@ -712,6 +725,7 @@ ignored. The checked-in `iris.toml` is a commented example of everything in this
 # ── Top-level scalars (must come before any [section]) ───────────────────────
 
 prom     = "prom.bin"       # PROM image; left as is, prom.bin (or the machine's release file) if present, else the built-in one; "(embedded)" forces the built-in one
+# prom_patch = "prom-patch.txt"  # Indy, Indigo2: words stored into the PROM image at load, pinned to its blake3
 nvram    = "nvram.bin"      # DS1386 NVRAM/RTC file (Indy); the PROM's flash (O2). Use one per install.
 nveeprom = "nveeprom.bin"   # 93CS56 NVRAM EEPROM file (Indigo2 only)
 cpu_eerom = "nvram.bin.cpu-eerom"  # CPU-config EEROM (Indy and Indigo2); default: nvram plus ".cpu-eerom"
@@ -972,6 +986,7 @@ iris [OPTIONS]
 Configuration
   --config <FILE>             Path to config file [default: iris.toml]
   --prom <FILE>               PROM image
+  --prom-patch <FILE>         Patch the PROM image at load time (Indy and Indigo2)
   --nvram <FILE>              NVRAM file (default: nvram.bin)
   --nveeprom <FILE>           Indigo2 NVRAM EEPROM file (default: nveeprom.bin)
   --cpu-eerom <FILE>          Indy/Indigo2 CPU-config EEROM file (default: <nvram>.cpu-eerom)

@@ -28,6 +28,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   CPU-config EEROM asks for one. Big-endian guests are unchanged. `jitv2`
   falls back to the interpreter for it.
 - A snapshot of a little-endian Indy restores little-endian.
+- `prom_patch` (`--prom-patch`) stores a short list of words into the Indy or
+  Indigo2 PROM image at load, so a little-endian program can start under the
+  stock PROM. The file names the blake3 of the image it is for, which iris now
+  prints when it loads a PROM, and any other image is refused.
 
 ### IndyCam
 
