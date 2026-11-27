@@ -35,6 +35,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   Disable, so a driver that never sends Enable gets keys.
 - The monitor's `ps2 key` presses Delete and Tab, for Ctrl+Alt+Delete and
   Ctrl+Tab.
+- `ioc raise <0|1|map> <bit>` asserts one INT3 source (local 0, local 1 or
+  mappable status bit) so a run can drive interrupts no device raises.
 - `prom_patch` (`--prom-patch`) stores a short list of words into the Indy or
   Indigo2 PROM image at load, so a little-endian program can start under the
   stock PROM. The file names the blake3 of the image it is for, which iris now
