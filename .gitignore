@@ -13,6 +13,7 @@ prom.bin
 nvram.bin
 # Runtime files iris writes in the working directory.
 nvram.bin.*.tmp
+nvram.bin.cpu-eerom
 /.iris/
 Cargo.lock
 iris.toml

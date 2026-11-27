@@ -13,6 +13,12 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ## November 2026
 
+### Little-endian Indy
+
+- The Indy's and Indigo2's CPU-config EEROM, where the byte order lives, is
+  kept in a file beside the NVRAM (`cpu_eerom`, `--cpu-eerom`). A new file
+  boots big-endian, as before.
+
 ### IndyCam
 
 - The host camera works with cameras that offer only MJPEG, NV12, RGB or gray

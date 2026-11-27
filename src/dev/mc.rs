@@ -1129,6 +1129,7 @@ impl Device for MemoryController {
             self.running.store(false, Ordering::SeqCst);
         }
         self.giodma.cond.notify_all();
+        self.state.lock().eeprom.lock().stop();
         let mut threads = self.threads.lock();
         for t in threads.drain(..) {
             let _ = t.join();
@@ -1550,6 +1551,23 @@ mod tests {
         spy.0.lock().clear();
         mc.write32((MC_BASE + REG_CPUCTRL0) as u64, CPUCTRL0_WRST);
         assert!(matches!(spy.0.lock()[..], [Signal::Reset(true, _)]));
+    }
+
+    #[test]
+    fn a_stopped_mc_keeps_the_eerom_in_its_file() {
+        use crate::devlog::LogModule;
+        let path = std::env::temp_dir().join(format!("iris-mc-eerom-{}", std::process::id()));
+        let file = path.to_str().unwrap().to_owned();
+        let _ = std::fs::remove_file(&path);
+        let eeprom = Arc::new(Mutex::new(Eeprom93c56::with_path(LogModule::Eeprom, file.clone())));
+        eeprom.lock().set_word(0, 0xFBFF);
+        MemoryController::new(eeprom, true, [0; 4]).stop();
+
+        let reloaded = Arc::new(Mutex::new(Eeprom93c56::with_path(LogModule::Eeprom, file)));
+        let mc = MemoryController::new(reloaded, true, [0; 4]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!mc.eerom_byte_order());
+        assert_ne!(ctrl0(&mc) & CPUCTRL0_LITTLE, 0);
     }
 
     #[test]
