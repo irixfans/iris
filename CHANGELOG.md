@@ -11,6 +11,8 @@ history; author dates can differ after rebases or cherry-picks. Historical
 feature names describe the build at the time, not flags to use today. Commit
 hashes are given where a change is easiest to understand by reading the commit.
 
++- `ioc raise <0|1|map> <bit>` asserts one INT3 source (local 0, local 1 or
++  mappable status bit) so a run can drive interrupts no device raises.
 ## December 2026
 
 ### Machines
