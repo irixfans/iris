@@ -700,6 +700,14 @@ all follow it; `BadVAddr` is the address the program used. Status.RE is not
 modelled and says so once. With `jitv2` a little-endian CPU runs on the
 interpreter.
 
+The HPC3 follows the CPU's order for DMA through its own bits: each channel's endian bit
+(Ethernet and SCSI control, PBUS control) puts that channel's data where the lane rule
+above reads it, a byte at A xor 7, a halfword at A xor 6, a word at A xor 4, and
+GIO_MISC `des_endian` does the same for descriptor words. Every combination of channel
+bit, descriptor bit and CPU order is modelled. The bits' reset values are unknown, and
+iris resets them to clear. The 16-bit PBUS
+sample swap iris applied before is gone.
+
 A PROM patch (`prom_patch`, `--prom-patch`) is a stopgap until a little-endian PROM
 rebuild boots, which loads through `prom` as any PROM does and will replace it. The
 file lists words for image offsets and names the image they are for, by the blake3 that
