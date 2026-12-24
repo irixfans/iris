@@ -24,6 +24,11 @@ pub(super) struct LineFrag {
     blend: bool,
     func: u32,
     konst: u32,
+    fog: bool,
+    /// The fog stepper: its start and its slope along the major axis.
+    f0: i64,
+    df: i64,
+    fog_colour: u32,
     atest: bool,
     afunc: u32,
     aref: u32,
@@ -123,6 +128,12 @@ impl LineFrag {
                     fr = [0; 3];
                 }
             }
+            if self.fog {
+                c = CrimeRe::fog_rgb(self.fog_colour, self.f0 + self.df * d, c);
+                if self.smooth {
+                    fr = [0; 3];
+                }
+            }
             if self.aa {
                 // The coverage scales by the end coverage at either end.
                 let mut endc = 64;
@@ -139,7 +150,8 @@ impl LineFrag {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    // Always inline: as a call, every line pixel passed its colour arrays through the stack.
+    #[inline(always)]
     fn plot<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: u32, y: u32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3], dmaj: i64, co: Option<usize>, zo: Option<usize>) {
         // GL order, as for triangles: the alpha test before the buffer.
         if self.atest && !CrimeRe::alpha_pass(self.afunc, self.aref, ca) {
@@ -438,6 +450,12 @@ impl CrimeRe {
             blend: dm & draw::BLEND != 0 && (dst.bd == 4 || nar != Narrow::Word) && (fmt != 0 || half),
             func: g(BLEND_FUNC),
             konst: g(BLEND_CONST),
+            // Fog, on RGB only: the start at the first pixel, the slope on
+            // the major axis as the library writes it.
+            fog: dm & draw::FOG != 0 && !point && (fmt != 0 || nar != Narrow::Word),
+            f0: s32r(FOG_FS),
+            df: if steep { s32r(FOG_DFDY) } else { s32r(FOG_DFDX) },
+            fog_colour: g(FOG_COLOR),
             // The alpha test needs an RGB destination, as for triangles.
             atest: dm & draw::ALPHA_TEST != 0 && (fmt != 0 || nar != Narrow::Word),
             afunc: (g(ALPHA_TEST) >> 8) & 7,
@@ -560,6 +578,7 @@ impl LineFrag {
             smooth: self.smooth,
             steep: self.steep,
             dither: CrimeRe::dithers(dm) && self.nar != Narrow::Word,
+            fog: self.fog,
             blend: self.blend.then_some((self.func & 0xfff) as u16),
             atest: self.atest.then_some(self.afunc as u8),
             depth: self.zs.key().0,
@@ -574,6 +593,7 @@ impl LineFrag {
         ctx.shade = std::array::from_fn(|k| pl(self.c0[k], self.dc[k]));
         ctx.cref = self.flat;
         ctx.zp = pl(self.z0, self.dz);
+        ctx.fogp = pl(self.f0, self.df);
         ctx.sqp = pl(self.sq0, self.ds);
         ctx.tqp = pl(self.tq0, self.dt);
         ctx.qp = pl(self.q0, self.dq);

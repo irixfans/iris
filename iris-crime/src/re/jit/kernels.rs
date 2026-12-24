@@ -487,6 +487,8 @@ impl E<'_> {
             let tp = if k.tex.is_some() { [e.plane_ld(crm_off!(sqp)), e.plane_ld(crm_off!(tqp)), e.plane_ld(crm_off!(qp))] } else { [P([z; 3]); 3] };
             let bconst = if k.blend.is_some() { e.sld32x4(crm_soff!(bconst)) } else { [z; 4] };
             let aref = if k.atest.is_some() { e.sld32(crm_soff!(aref)) } else { z };
+            let fogc = if k.fog { e.sld32x4(crm_soff!(fogc)) } else { [z; 4] };
+            let fogp = if k.fog { e.plane_ld(crm_off!(fogp)) } else { P([z; 3]) };
             let sten = e.stencil_inv(k.stencil.is_some());
             let tex = k.tex.map(|t| e.tex_inv(t));
             let col = e.b.ins().band_imm_s(i, 7);
@@ -548,6 +550,13 @@ impl E<'_> {
                 );
                 c = [out[0], out[1], out[2], out[3]];
                 fr = [out[4], out[5], out[6]];
+            }
+            if k.fog {
+                let f = at(e, fogp, d);
+                c = e.fog_rgb(f, fogc, c);
+                if k.smooth {
+                    fr = [e.c(0); 3];
+                }
             }
             if k.aa {
                 // The coverage, scaled by the end coverage at either end.

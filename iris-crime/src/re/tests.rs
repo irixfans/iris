@@ -1269,6 +1269,31 @@ fn a_fogged_gl_point_and_rectangle_take_the_start_factor() {
     assert_eq!(&ram.bytes(0x0100_0000 + 5 * 512 + 3 * 4, 3), &want[..3]);
 }
 
+/// A fogged GL line steps its factor along the major axis, plain or
+/// antialiased.
+#[test]
+fn a_fogged_gl_line_steps_its_factor() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + FOG_FS, 32 << 12);
+    re.write32(base + FOG_DFDX, 16 << 12);
+    re.write32(base + AA_COV, 0x4040);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    for (y, dm) in [(1u32, 0x0040_4070u32), (3, 0x0040_5470)] {
+        re.write32(base + DRAWMODE, dm);
+        re.write32(base + BLEND_FUNC, 0x45);
+        re.write32(base + PRIMITIVE, 0x0100_0000);
+        re.write32(base + FG, 0xff00_00ff);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(y) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(8) as u64) << 32 | gl(y) as u64);
+    }
+    assert_eq!(reds8(&ram, 1), [32, 48, 64, 80, 96, 112, 128, 144]);
+    // Antialiased: each red scaled by the coverage over black.
+    let aa = reds8(&ram, 3);
+    assert!(aa.windows(2).all(|w| w[0] < w[1]) && aa[0] < 32, "{aa:?}");
+}
+
 /// A flat colour-index GL triangle stores FG's index as it stands, as
 /// gr_osview's bars ask (FG 2 into a pixel-type-0 buffer).
 #[test]

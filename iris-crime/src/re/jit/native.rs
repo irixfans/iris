@@ -930,6 +930,12 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
                 fr = [0; 3];
             }
         }
+        if k.fog {
+            cl = fog_rgb(at(&c.fogp, d), wide4(s.fogc), cl);
+            if k.smooth {
+                fr = [0; 3];
+            }
+        }
         if k.aa {
             // The coverage, scaled by the end coverage at either end.
             // SAFETY: the coverage array has a byte for each of the 64 pixels.

@@ -215,6 +215,7 @@ pub(in crate::re) struct LineKey {
     /// Major axis y.
     pub steep: bool,
     pub dither: bool,
+    pub fog: bool,
     pub atest: Option<u8>,
     pub blend: Option<u16>,
     pub depth: Option<(u8, bool)>,

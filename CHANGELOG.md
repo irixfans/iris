@@ -231,6 +231,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2: textured GL points show their texel instead of the flat colour.
 - O2: textured GL rectangles are no longer drawn in the flat colour.
 - O2: fog applies to GL points and rectangles.
+- O2: fog applies to GL lines.
 
 ### Machines
 
