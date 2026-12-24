@@ -494,6 +494,7 @@ impl Ip32Bus {
             bus.mace.enable_ps2(mouse);
         }
         bus.gbe.connect_irq(bus.crime.regs.clone());
+        bus.crime.re.connect_irq(bus.crime.regs.clone());
         if let Some([bus_a, bus_b]) = opts.scsi {
             // The controller fetches its work from host memory, which it
             // reaches through the PCI bridge it is attached to.
@@ -762,6 +763,7 @@ impl Ip32Bus {
     /// on the hardware. The PROM sets up the rest again as it starts.
     pub fn power_on(&self) {
         use crate::traits::Resettable;
+        self.crime.re.reset_irq();
         self.crime.regs.power_on();
         let m = &self.mace;
         let devices: [&dyn Resettable; 8] =

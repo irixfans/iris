@@ -354,6 +354,176 @@ fn an_8bit_pixmap_copies_out_of_linear_b_into_the_root_window() {
     assert_eq!(&m.bytes(0x0100_0000 + 40, (0x0100_0000 + 44) - (0x0100_0000 + 40)), &[0, 0, 0, 0x21]);
 }
 
+/// A condition that holds is told again after a cold reset, once the control
+/// word is rewritten, and after a snapshot is loaded.
+#[test]
+fn the_interrupt_conditions_are_told_again_after_a_reset_or_a_load() {
+    use crate::traits::{Resettable, Saveable};
+    use crate::{clock::Clock, ust::MaceUst, Crime};
+    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+    let crime = Arc::new(Crime::new(Arc::new(MaceUst::new(Clock::stepped()))));
+    re.connect_irq(crime.clone());
+    let base = 0x1500_0000u64;
+    let control = || assert_eq!(re.write32(base + IB_CONTROL as u64, 48 << 21 | 24 << 14), BUS_OK);
+    // Inputs 25 to 27: the queue drained, empty and idle.
+    let drained = |when: &str| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (crime.intstat() >> 25) & 7 != 0o5 {
+            assert!(std::time::Instant::now() < until, "{when}: {:o}", (crime.intstat() >> 25) & 7);
+            std::thread::yield_now();
+        }
+    };
+    re.start(re.clone(), |r| r);
+    control();
+    drained("at first");
+    re.reset_irq();
+    crime.power_on();
+    control();
+    assert_eq!(re.write32(base + FG as u64, 0), BUS_OK);
+    drained("after a cold reset");
+    let state = re.save_state();
+    crime.power_on();
+    re.load_state(&state).unwrap();
+    drained("after a load");
+    re.stop();
+}
+
+/// A control word still queued at a cold reset does not come back after it.
+#[test]
+fn a_cold_reset_drops_a_queued_control_write() {
+    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+    let base = 0x1500_0000u64;
+    // No engine thread yet, so the write stays in the buffer.
+    assert_eq!(re.write32(base + IB_CONTROL as u64, 48 << 21 | 24 << 14), BUS_OK);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            re.start(re.clone(), |r| r);
+        });
+        re.reset_irq();
+    });
+    re.wait_idle();
+    assert_eq!(re.regs.lock().unwrap()[(IB_CONTROL / 4) as usize], 0);
+    re.stop();
+}
+
+/// IRIX's two handlers: full moves its threshold past the level and arms
+/// empty at the waiter's target, and empty puts the full threshold back.
+#[test]
+fn the_empty_handler_restores_the_full_threshold() {
+    use crate::{clock::Clock, ust::MaceUst, Crime};
+    for (full, target) in [(20, 6), (48, 24)] {
+        let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+        let crime = Arc::new(Crime::new(Arc::new(MaceUst::new(Clock::stepped()))));
+        re.connect_irq(crime.clone());
+        let base = 0x1500_0000u64;
+        let push = |n: u32| (0..n).for_each(|_| assert_eq!(re.write32(base + FG as u64, 0), BUS_OK));
+        let control = |full: u32, empty: u32| assert_eq!(re.write32(base + IB_CONTROL as u64, full << 21 | empty << 14), BUS_OK);
+        // Inputs 25 (empty) and 26 (full).
+        let lines = || (crime.intstat() >> 25) & 3;
+        control(full, 0);
+        push(full);
+        assert_eq!(lines(), 0o2, "full {full}");
+        control(full + 2, target);
+        assert_eq!(lines(), 0, "full threshold raised, full {full}");
+        re.start(re.clone(), |r| r);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while lines() != 1 {
+            assert!(std::time::Instant::now() < until, "full {full}: lines {:o}", lines());
+            std::thread::yield_now();
+        }
+        control(full, target);
+        re.wait_idle();
+        re.stop();
+        // Nothing drains now, so each write raises the level by one.
+        push(target);
+        assert_eq!(lines(), 1, "at the target, full {full}");
+        push(1);
+        assert_eq!(lines(), 0, "past the target, full {full}");
+        push(full - target - 1);
+        assert_eq!(lines(), 0, "at the full threshold {full}");
+        push(1);
+        assert_eq!(lines(), 2, "past the full threshold {full}");
+    }
+}
+
+/// Inputs 25 (empty), 26 (full) and 27 (idle) follow the buffer, and 22 to
+/// 24 latch them: a cleared latch whose condition holds sets again.
+#[test]
+fn the_interface_buffer_raises_its_interrupts_at_the_thresholds() {
+    use crate::{clock::Clock, crime_reg, ust::MaceUst, Crime};
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = Arc::new(CrimeRe::new(ram));
+    let crime = Arc::new(Crime::new(Arc::new(MaceUst::new(Clock::stepped()))));
+    re.connect_irq(crime.clone());
+    let base = 0x1500_0000u64;
+    // Inputs 27..22 of INTSTAT.
+    let raised = || (crime.intstat() >> 22) & 0x3f;
+    let clear = || crime.write64(crime_reg::HARDINT as u64, 0);
+    let (empty, full, idle) = (0o10, 0o20, 0o40);
+    let latched = |levels: u64| levels >> 3;
+    // No engine thread yet, so each write stays in the buffer.
+    let push = |n: usize| (0..n).for_each(|_| assert_eq!(re.write32(base + FG as u64, 0), BUS_OK));
+    push(1);
+    assert_eq!(raised(), 0, "no control word yet");
+    re.write32(base + IB_CONTROL as u64, 20 << 21 | 4 << 14);
+    push(2);
+    assert_eq!(raised(), empty | latched(empty), "level 4");
+    push(1);
+    assert_eq!(raised(), latched(empty), "level 5: the latch holds");
+    clear();
+    assert_eq!(raised(), 0);
+    push(15);
+    assert_eq!(raised(), 0, "level 20");
+    push(1);
+    assert_eq!(raised(), full | latched(full), "level 21");
+    re.start(re.clone(), |r| r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let held = empty | idle;
+    while raised() & 0o70 != held {
+        assert!(std::time::Instant::now() < until, "{:o}", raised());
+        std::thread::yield_now();
+    }
+    assert_eq!(raised(), held | latched(empty | full | idle));
+    clear();
+    assert_eq!(raised(), held | latched(held));
+    re.stop();
+}
+
+/// The engine publishes what it has consumed before it reports, so the full
+/// input falls while the queue drains, not only once it is empty.
+#[test]
+fn the_full_input_falls_while_the_queue_is_still_draining() {
+    use crate::irq::InterruptController;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    struct Probe {
+        re: std::sync::Weak<CrimeRe>,
+        left: AtomicUsize,
+    }
+    impl InterruptController for Probe {
+        fn set_line(&self, line: u32, level: bool) {
+            if let (26, false, Some(re)) = (line, level, self.re.upgrade()) {
+                self.left.store(re.ib.len(), SeqCst);
+            }
+        }
+    }
+    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+    let probe = Arc::new(Probe { re: Arc::downgrade(&re), left: AtomicUsize::new(usize::MAX) });
+    re.connect_irq(probe.clone());
+    let base = 0x1500_0000u64;
+    // No engine thread yet: 60 writes stay queued, past a full field of 48.
+    assert_eq!(re.write32(base + IB_CONTROL as u64, 48 << 21), BUS_OK);
+    (0..59).for_each(|_| assert_eq!(re.write32(base + FG as u64, 0), BUS_OK));
+    re.start(re.clone(), |r| r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while probe.left.load(SeqCst) == usize::MAX {
+        assert!(std::time::Instant::now() < until, "the full input never fell");
+        std::thread::yield_now();
+    }
+    assert!(probe.left.load(SeqCst) > 0, "the full input fell only once the queue drained");
+    re.stop();
+}
+
 /// NetBSD's Render text: an 8-bit glyph mask in linear B blended onto a
 /// 32-bit RGBA window with ZERO, ONE_MINUS_SRC_ALPHA (black text), and
 /// a 32-bit coloured one with SRC_ALPHA, ONE_MINUS_SRC_ALPHA, with the
