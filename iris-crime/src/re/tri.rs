@@ -246,11 +246,14 @@ impl TriFrag {
 
     /// The source colour at a pixel as RGBA, before fog and packing.
     #[inline(always)]
-    fn rgba_tex<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64) -> [u32; 4] {
+    fn rgba_tex<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
         match &self.tex {
-            Some(t) => self.rgba_textured(r, mem, t, px, py),
-            None if self.shaded => self.channels(px, py),
-            None => self.cref,
+            Some(t) => self.rgba_textured(r, mem, t, px, py, own),
+            None => match own {
+                Some(c) => c,
+                None if self.shaded => self.channels(px, py),
+                None => self.cref,
+            },
         }
     }
 
@@ -258,10 +261,10 @@ impl TriFrag {
     /// return their colour in place, where the shared exit copied it from
     /// words just written and stalled for as long as the rest of the pixel.
     #[inline(never)]
-    fn rgba_textured<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, t: &Texture, px: i64, py: i64) -> [u32; 4] {
+    fn rgba_textured<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, t: &Texture, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
         let (dx, dy) = (px - self.rx, py - self.ry);
         if self.qp.at(dx, dy) == 0 {
-            return self.cref;
+            return own.unwrap_or(self.cref);
         }
         let st = |dx: i64, dy: i64| {
             let d = CrimeRe::persp_q(self.qp.at(dx, dy));
@@ -278,12 +281,12 @@ impl TriFrag {
             CrimeRe::tex_lod(t, [(sx - s0, tx_ - t0), (sy - s0, ty - t0)])
         };
         let tx = t.sample(r, mem, s0, t0, lod);
-        CrimeRe::tex_env(r, t, tx, self.channels(px, py))
+        CrimeRe::tex_env(r, t, tx, own.unwrap_or_else(|| self.channels(px, py)))
     }
 
     #[inline(always)]
-    fn rgba_at<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64) -> [u32; 4] {
-        let c = self.rgba_tex(r, mem, px, py);
+    fn rgba_at<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
+        let c = self.rgba_tex(r, mem, px, py, own);
         if !self.fog {
             return c;
         }
@@ -315,18 +318,21 @@ impl TriFrag {
             }
         }
         for (i, x, y) in pixels(b, b.mask) {
-            self.fragment(r, mem, x as i32, y as i32, cbase.map(|o| o + pix_off(i, self.dst.bd)), zbase.map(|o| o + pix_off(i, 4)));
+            self.fragment(r, mem, x as i32, y as i32, cbase.map(|o| o + pix_off(i, self.dst.bd)), zbase.map(|o| o + pix_off(i, 4)), None);
         }
     }
 
     /// One fragment at (x, y): its colour word at `co` and its depth and
-    /// stencil word at `zo`, where those are mapped.
+    /// stencil word at `zo`, where those are mapped. A pixel transfer's
+    /// `own` pixel, in the destination's type and as RGBA, is its colour.
     #[inline(always)]
-    fn fragment<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: i32, y: i32, co: Option<usize>, zo: Option<usize>) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fragment<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: i32, y: i32, co: Option<usize>, zo: Option<usize>, own: Option<(u32, [u32; 4])>) {
         let (px, py) = (x as i64, y as i64);
         // GL order: the alpha test before the depth test, so a rejected
         // fragment leaves depth alone.
-        let src = if self.needs_rgba { Some(self.rgba_at(r, mem, px, py)) } else { None };
+        let rgba = own.map(|o| o.1);
+        let src = if self.needs_rgba { Some(self.rgba_at(r, mem, px, py, rgba)) } else { None };
         if self.atest && !CrimeRe::alpha_pass(self.afunc, self.aref, src.unwrap()[3]) {
             return;
         }
@@ -341,15 +347,15 @@ impl TriFrag {
             Some(c) if self.blend => {
                 let (at, n) = if self.b332 { (o + self.b332_off, 1) } else if self.half { (o + self.half_off, 2) } else { (o, 4) };
                 let c = CrimeRe::blend(self.bfunc, self.bconst, c, self.unpack(CrimeRe::get_px(mem, at, n)));
-                if self.dither { self.pack_at(x, y, c, if self.smooth { [0; 3] } else { [8; 3] }) } else { self.pack(c) }
+                if self.dither { self.pack_at(x, y, c, if self.smooth || own.is_some() { [0; 3] } else { [8; 3] }) } else { self.pack(c) }
             }
-            Some(c) if self.dither => self.pack_at(x, y, c, self.frac_at(px, py)),
+            Some(c) if self.dither => self.pack_at(x, y, c, if own.is_some() { [0; 3] } else { self.frac_at(px, py) }),
             Some(c) => self.pack(c),
             None => {
-                if self.tex.is_none() && !self.shaded && !self.fog {
-                    self.flat
-                } else {
-                    self.pack(self.rgba_at(r, mem, px, py))
+                match own {
+                    Some((raw, _)) if self.tex.is_none() => raw,
+                    None if self.tex.is_none() && !self.shaded && !self.fog => self.flat,
+                    _ => self.pack(self.rgba_at(r, mem, px, py, rgba)),
                 }
             }
         };
@@ -502,6 +508,15 @@ impl CrimeRe {
     /// A triangle's fragment state from its registers and its vertices
     /// (1/64 pixel, window offset applied).
     pub(super) fn tri_frag(&self, r: &PipeRegs, dst: Buf, v: [(i64, i64); 3]) -> TriFrag {
+        let mut f = self.tri_state(r, dst, v);
+        if super::jit::mode() != super::jit::MODE_OFF {
+            f.jit = super::jit::compile_for(self, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c));
+        }
+        f
+    }
+
+    /// `tri_frag` with no compiled kernel.
+    fn tri_state(&self, r: &PipeRegs, dst: Buf, v: [(i64, i64); 3]) -> TriFrag {
         let g = |off: u32| r[(off / 4) as usize];
         let (dm, prim) = (g(DRAWMODE), g(PRIMITIVE));
         // Gouraud: each channel is its 8.12 start value plus its x and
@@ -663,10 +678,27 @@ impl CrimeRe {
         // rectangles do: read as RGBA it is the red channel, FG >> 24,
         // which drew gr_osview's index-2 bars as index 0.
         f.flat = if (dmode >> 4) & 0xf == 0 && !smooth { fgc } else { f.pack(f.cref) };
-        if super::jit::mode() != super::jit::MODE_OFF {
-            f.jit = super::jit::compile_for(self, r, self.next_sctx(), self.next_ctx(), |c| f.jit_parts(r, c));
-        }
         f
+    }
+
+    /// GL pixel transfers' fragment state, if a stage is on. That each pixel runs
+    /// the stages is inferred.
+    pub(super) fn xfer_frag(&self, r: &PipeRegs, dst: Buf, x: i32, y: i32) -> Option<TriFrag> {
+        let dm = r[(DRAWMODE / 4) as usize];
+        let stages = draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::TEXTURE | draw::FOG;
+        if dm & draw::GL == 0 || dm & (stages | draw::BLEND | draw::DITHER) == 0 {
+            return None;
+        }
+        let mut f = self.tri_state(r, dst, [(64 * x as i64, 64 * y as i64); 3]);
+        // A pixel already in the narrow type keeps its value unless its colour
+        // changes on the way, as what the O2 dithers it to is unknown.
+        let kind = |mode: u32| std::mem::discriminant(&Self::narrow_of(r[(mode / 4) as usize]));
+        if kind(BUFMODE_SRC) == kind(BUFMODE_DST) && f.tex.is_none() && !f.fog && !f.blend {
+            f.dither = false;
+            f.needs_rgba = f.atest;
+        }
+        // `blend_xfer` blends 32-bit words.
+        (dm & stages != 0 || (f.blend && !Self::xfer_blends(r, dst.bd)) || f.dither).then_some(f)
     }
 }
 

@@ -101,6 +101,19 @@ impl CrimeRe {
         };
         // Read the whole source first, as the tiled copy does.
         let blend = Self::xfer_blends(r, dbd);
+        // Fragment stages read the tile tables, decoded as `pixel_pipe` does.
+        let mut frag = None;
+        if gl && !lin(db) {
+            let (tiles, rebuilt) = self.tiles.current(r, mem, |_| {});
+            if rebuilt {
+                self.state_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: the registers stay locked and nothing is queued (fenced).
+            let p = unsafe { PipeRegs::view(r[PAGE..].as_ptr(), tiles) };
+            frag = self.xfer_frag(&p, dst_tiled, x0, y0).map(|f| (f, p));
+        }
+        let raw = blend || frag.is_some();
+        let stipple = Self::xfer_stipple(r);
         self.banded_copy(
             mem,
             w as usize,
@@ -108,14 +121,19 @@ impl CrimeRe {
             false,
             |mem, j, i| {
                 let v = src_at(mem, i, j).map(|o| Self::get_px(mem, o, sbd)).unwrap_or(0);
-                if blend { v } else { Self::convert(v, sm, dmode, sbd.min(dbd)) }
+                if raw { v } else { Self::convert(v, sm, dmode, sbd.min(dbd)) }
             },
             |mem, j, i, v| {
                 let (x, y) = at(i, j);
-                if !clip.ok(mem, x, y) {
+                let i0 = (x - sx.min(sx + (w - 1) * dx)) as u32;
+                if !clip.ok(mem, x, y) || stipple.is_some_and(|(pattern, start, len)| (pattern >> (31 - (start + i0) % len)) & 1 == 0) {
                     return;
                 }
-                if let Some(o) = dst_at(mem, i, j) {
+                if let Some((f, p)) = &frag {
+                    let co = dst_at(mem, i, j);
+                    let zo = (x >= 0 && y >= 0).then(|| Self::locate(p, mem, ZBUF, x as u32, y as u32)).flatten();
+                    f.fragment(p, mem, x, y, co, zo, Some(Self::xfer_pixel(v, sm, dmode, sbd.min(dbd))));
+                } else if let Some(o) = dst_at(mem, i, j) {
                     let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
                     if lin(db) { Self::put(r, mem, o, dbd, v) } else { Self::put_px(r, mem, o, dmode, dbd, v) }
                 }
@@ -181,6 +199,15 @@ impl CrimeRe {
         }
     }
 
+    /// A GL transfer's polygon stipple as (pattern, first bit, length), if on
+    /// (inferred: it runs from the rectangle's left edge, as in a filled one).
+    pub(super) fn xfer_stipple<R: RegFile + ?Sized>(r: &R) -> Option<(u32, u32, u32)> {
+        let g = |off: u32| r[(off / 4) as usize];
+        let (dm, mode) = (g(DRAWMODE), g(STIPPLE_MODE));
+        let on = dm & draw::GL != 0 && dm & draw::POLY_STIPPLE != 0;
+        on.then(|| (g(STIPPLE_PATTERN), (mode >> 24) & 0x1f, ((mode >> 16) & 0x1f) + 1))
+    }
+
     /// Whether a transfer into a buffer of `dbd`-byte words blends: with
     /// DrawMode.enBlend set and an RGB(A) destination of 32-bit words, not
     /// split for double buffering. NetBSD's X server draws antialiased text
@@ -189,6 +216,13 @@ impl CrimeRe {
     pub(super) fn xfer_blends<R: RegFile + ?Sized>(r: &R, dbd: u32) -> bool {
         let (dm, dmode) = (r[(DRAWMODE / 4) as usize], r[(BUFMODE_DST / 4) as usize]);
         dm & draw::BLEND != 0 && dbd == 4 && (dmode >> 4) & 0xf != 0 && dmode & 2 == 0
+    }
+
+    /// Source pixel `v` as a fragment's colour: in the destination's pixel
+    /// type, and as RGBA.
+    pub(super) fn xfer_pixel(v: u32, smode: u32, dmode: u32, bd: u32) -> (u32, [u32; 4]) {
+        let c = Self::convert(v, smode, 0x20, 4);
+        (Self::convert(v, smode, dmode, bd), [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff])
     }
 
     /// Source pixel `s`, as read from its buffer, blended over destination

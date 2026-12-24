@@ -1623,6 +1623,144 @@ fn a_read_back_fills_the_linear_buffer_bottom_row_first() {
     }
 }
 
+/// GL pixel transfers carry the draw mode: each pixel takes the alpha
+/// test and fog, copied from a tiled window or drawn from linear memory.
+#[test]
+fn gl_pixel_transfers_run_the_fragment_stages() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let buf = 0x0030_0000u32;
+    re.write64(base + TLB_LINEAR_A + 8, (1u64 << 31 | (buf >> 12) as u64) << 32);
+    // Alpha 0x40 then 0xc0, in linear memory and in row 4 of the window.
+    for (x, px) in [0xc864_0040u32, 0xc864_00c0].into_iter().enumerate() {
+        ram.write(buf as usize + 4 * x, &px.to_be_bytes());
+        ram.write(0x0100_0000 + 4 * 512 + 4 * x, &px.to_be_bytes());
+    }
+    // Alpha GREATER 0x80, and fog at factor 128.
+    re.write32(base + ALPHA_TEST, 0x480);
+    re.write32(base + FOG_COLOR, 0x1020_3000);
+    re.write32(base + FOG_FS, 128 << 12);
+    re.write32(base + DRAWMODE, draw::GL | draw::PIXEL_XFER | draw::ALPHA_TEST | draw::FOG | 0xf << 3);
+    re.write32(base + LOGIC_OP, 3);
+    let want = CrimeRe::fog_rgb(0x1020_3000, 128 << 12, [200, 100, 0, 255]).map(|c| c as u8);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    let corners = |y: u32| {
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(y) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(1) as u64) << 32 | gl(y) as u64);
+    };
+    let row = |y: usize| [0, 1].map(|x| ram.bytes(0x0100_0000 + y * 512 + 4 * x, 3).to_vec());
+    let drawn = [vec![0; 3], want[..3].to_vec()];
+    // Copy row 4 to row 1.
+    re.write32(base + BUFMODE_SRC, 0x220);
+    re.write32(base + XFER_SRC, 4);
+    re.write32(base + XFER_STEP_X, 1);
+    re.write32(base + PRIMITIVE, 0x0302_0000);
+    corners(1);
+    assert_eq!(row(1), drawn, "tiled copy");
+    // Draw the linear pixels into row 2.
+    re.write32(base + BUFMODE_SRC, 0x1220);
+    re.write32(base + XFER_STEP_X, 4);
+    re.write32(base + XFER_STEP_ROW, 4);
+    re.write32(base + XFER_SRC, 0x2000);
+    corners(2);
+    assert_eq!(row(2), drawn, "linear source");
+}
+
+/// GL pixel transfers also take depth, stencil, texture, blending, dithering
+/// and polygon stipple, the narrow and double-buffered windows included.
+#[test]
+fn gl_pixel_transfers_take_depth_stencil_texture_blend_dither_and_stipple() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    levelled_map(&re, &ram);
+    let color = |x: usize, y: usize| 0x0100_0000 + y * 512 + 4 * x;
+    let word = |a: usize| u32::from_be_bytes(ram.bytes(a, 4).try_into().unwrap());
+    let fill = |y: usize, px: u32| (0..4).for_each(|x| ram.write(color(x, y), &px.to_be_bytes()));
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write32(base + BUFMODE_SRC, 0x220);
+    re.write32(base + XFER_STEP_X, 1);
+    re.write32(base + XFER_STEP_ROW, 1);
+    re.write32(base + LOGIC_OP, 3);
+    // Copy the four pixels from (0, sy) to (0, dy), stages `dm`.
+    let copy = |dm: u32, sy: u32, dy: u32| {
+        re.write32(base + DRAWMODE, draw::GL | draw::PIXEL_XFER | 0xf << 3 | dm);
+        re.write32(base + XFER_SRC, sy);
+        re.write32(base + PRIMITIVE, 0x0302_0000);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(dy) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(3) as u64) << 32 | gl(dy) as u64);
+    };
+    fill(8, 0xc864_00ff);
+
+    // Depth LESS at 0x80 passes over 0xffffff only, and writes it.
+    let z = |x: usize| 0x0110_0000 + 512 + 4 * x;
+    for x in 0..4 {
+        ram.write(z(x), &(if x < 2 { 0x10u32 } else { 0xff_ffff }).to_be_bytes());
+    }
+    re.write32(base + DEPTH_FUNC, 1 << 25);
+    re.write64(base + DEPTH_Z0, 0x80 << 12);
+    copy(draw::DEPTH_TEST | draw::DEPTH_MASK, 8, 1);
+    assert_eq!(reds8(&ram, 1)[..4], [0, 0, 200, 200]);
+    assert_eq!((word(z(0)), word(z(2))), (0x10, 0x80));
+
+    // Stencil ALWAYS, REPLACE with 5.
+    re.write32(base + STENCIL_MODE, 0x05ff_7002);
+    copy(draw::STENCIL_TEST, 8, 2);
+    assert_eq!(word(0x0110_0000 + 2 * 512) >> 24, 5);
+
+    // The texel at the raster position's coordinate, red.
+    re.write64(base + TEX_DSQDX, 0);
+    re.write64(base + TEX_DTQDY, 0);
+    copy(draw::TEXTURE, 8, 3);
+    assert_eq!(reds8(&ram, 3)[..4], [255; 4]);
+
+    // Polygon stipple: every other column, tiled and linear.
+    re.write32(base + STIPPLE_MODE, 31 << 16);
+    re.write32(base + STIPPLE_PATTERN, 0xaaaa_aaaa);
+    copy(draw::POLY_STIPPLE, 8, 4);
+    assert_eq!(reds8(&ram, 4)[..4], [200, 0, 200, 0]);
+    let buf = 0x0030_0000u32;
+    re.write64(base + TLB_LINEAR_A + 8, (1u64 << 31 | (buf >> 12) as u64) << 32);
+    (0..4).for_each(|x| ram.write(buf as usize + 4 * x, &0xc864_00ffu32.to_be_bytes()));
+    re.write32(base + BUFMODE_SRC, 0x1220);
+    re.write32(base + XFER_STEP_X, 4);
+    re.write32(base + XFER_STEP_ROW, 4);
+    copy(draw::POLY_STIPPLE, 0x2000, 5);
+    assert_eq!(reds8(&ram, 5)[..4], [200, 0, 200, 0]);
+    re.write32(base + BUFMODE_SRC, 0x220);
+    re.write32(base + XFER_STEP_X, 1);
+    re.write32(base + XFER_STEP_ROW, 1);
+
+    // A double-buffered 5,5,5 destination: red is bits 14:10 of the low half.
+    re.write32(base + BUFMODE_DST, 0x226);
+    let reds5 = |y: usize| [0, 1, 2, 3].map(|x| (word(color(x, y)) >> 10) & 31);
+    fill(8, 0x2000_00ff);
+    fill(6, 4 << 10);
+    re.write32(base + BLEND_FUNC, 0x11);
+    copy(draw::BLEND, 8, 6);
+    assert_eq!(reds5(6), [8; 4], "blend");
+
+    // 84 is 10.21 5-bit steps: some of the dither cell takes 11.
+    (8..12).for_each(|y| fill(y, 0x5400_00ff));
+    copy(draw::DITHER, 8, 12);
+    copy(draw::DITHER, 9, 13);
+    copy(draw::DITHER, 10, 14);
+    copy(draw::DITHER, 11, 15);
+    let cell: Vec<u32> = (12..16).flat_map(reds5).collect();
+    assert!(cell.iter().all(|&c| c == 10 || c == 11) && cell.contains(&11), "{cell:?}");
+
+    // A pixel already 5,5,5 keeps its value.
+    fill(16, 1 << 10);
+    re.write32(base + BUFMODE_SRC, 0x226);
+    copy(draw::DITHER, 16, 17);
+    assert_eq!(reds5(17), [1; 4]);
+    // Another stage on does not change that: an alpha test that always passes.
+    re.write32(base + ALPHA_TEST, 0x700);
+    (18..22).for_each(|y| copy(draw::DITHER | draw::ALPHA_TEST, 16, y));
+    assert_eq!((18..22).flat_map(reds5).collect::<Vec<_>>(), [1; 16]);
+}
+
 /// glDrawPixels and IRIS GL's lrectwrite, the reverse of a read-back: a GL
 /// rectangle (corners in the GL vertex registers, 13.6) filled from a
 /// packed linear buffer, the first row at the first vertex and the rest

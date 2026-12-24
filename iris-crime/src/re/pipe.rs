@@ -460,6 +460,22 @@ impl CrimeRe {
         }
     }
 
+    /// A tiled copy's source pixel, converted unless the write stage wants it raw.
+    #[inline(always)]
+    fn copy_get<R: RegFile + ?Sized>(r: &R, mem: &RamWindow, src: Buf, (x, y): (u32, u32), convert: Option<(u32, u32, u32)>) -> u32 {
+        let v = Self::locate(r, mem, src, x, y).map(|o| Self::get_px(mem, o, src.bd)).unwrap_or(0);
+        convert.map_or(v, |(sm, dm, bd)| Self::convert(v, sm, dm, bd))
+    }
+
+    /// A tiled copy's write with no fragment stage.
+    #[inline(always)]
+    fn copy_put<R: RegFile + ?Sized>(r: &R, mem: &mut RamWindow, dst: Buf, (x, y): (u32, u32), v: u32, blend: bool, dmode: u32) {
+        if let Some(o) = Self::locate(r, mem, dst, x, y) {
+            let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
+            Self::put_px(r, mem, o, dmode, dst.bd, v);
+        }
+    }
+
     /// A copy of `h` rows of `w` pixels: `read(mem, j, i)` gives row j's
     /// pixel i and `write(mem, j, i, v)` puts it. Everything is read
     /// before anything is written, through the engine's scratch, which
@@ -636,29 +652,39 @@ impl CrimeRe {
                         // the destination does first.
                         let src_first = (sy0 + soy) & 0xfff;
                         let rev = (src_first - y0) * ddy < 0;
-                        self.banded_copy(
-                            mem,
-                            w as usize,
-                            h as usize,
-                            rev,
-                            |mem, j, i| {
-                                let (i, j) = (i as i32, j as i32);
-                                let sx = ((sx0 + i * stx + sox) & 0xfff) as u32;
-                                let sy = ((sy0 + j * sty + soy) & 0xfff) as u32;
-                                let v = Self::locate(r, mem, src, sx, sy).map(|o| Self::get_px(mem, o, src.bd)).unwrap_or(0);
-                                if blend { v } else { Self::convert(v, g(BUFMODE_SRC), g(BUFMODE_DST), src.bd.min(dst.bd)) }
-                            },
-                            |mem, j, i, v| {
-                                let (x, y) = (x0 + i as i32 * ddx, y0 + j as i32 * ddy);
+                        let frag = self.xfer_frag(r, dst, x0, y0);
+                        let raw = blend || frag.is_some();
+                        let stipple = Self::xfer_stipple(r);
+                        let from = move |i: usize, j: usize| (((sx0 + i as i32 * stx + sox) & 0xfff) as u32, ((sy0 + j as i32 * sty + soy) & 0xfff) as u32);
+                        let to = move |i: usize, j: usize| (x0 + i as i32 * ddx, y0 + j as i32 * ddy);
+                        let (sm, dm) = (g(BUFMODE_SRC), g(BUFMODE_DST));
+                        let (w, h, bd) = (w as usize, h as usize, src.bd.min(dst.bd));
+                        let conv = (!raw).then_some((sm, dm, bd));
+                        // Two loops: testing for stipple and stages per pixel slowed plain copies.
+                        if frag.is_none() && stipple.is_none() {
+                            self.banded_copy(mem, w, h, rev, |mem, j, i| Self::copy_get(r, mem, src, from(i, j), conv), |mem, j, i, v| {
+                                let (x, y) = to(i, j);
                                 if x < 0 || y < 0 || !clip.ok(mem, x, y) {
                                     return;
                                 }
-                                if let Some(o) = Self::locate(r, mem, dst, x as u32, y as u32) {
-                                    let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
-                                    Self::put_px(r, mem, o, g(BUFMODE_DST), dst.bd, v);
+                                Self::copy_put(r, mem, dst, (x as u32, y as u32), v, blend, dm);
+                            });
+                        } else {
+                            let left = x0.min(x0 + (w as i32 - 1) * ddx);
+                            self.banded_copy(mem, w, h, rev, |mem, j, i| Self::copy_get(r, mem, src, from(i, j), conv), |mem, j, i, v| {
+                                let (x, y) = to(i, j);
+                                if x < 0 || y < 0 || !clip.ok(mem, x, y) || stipple.is_some_and(|(pattern, start, len)| (pattern >> (31 - (start + (x - left) as u32) % len)) & 1 == 0) {
+                                    return;
                                 }
-                            },
-                        );
+                                if let Some(f) = &frag {
+                                    let co = Self::locate(r, mem, dst, x as u32, y as u32);
+                                    let zo = Self::locate(r, mem, ZBUF, x as u32, y as u32);
+                                    f.fragment(r, mem, x, y, co, zo, Some(Self::xfer_pixel(v, sm, dm, bd)));
+                                } else {
+                                    Self::copy_put(r, mem, dst, (x as u32, y as u32), v, blend, dm);
+                                }
+                            });
+                        }
                         return None;
                     }
                     let (dxs, dys) = (sx0 - x0, sy0 - y0);
