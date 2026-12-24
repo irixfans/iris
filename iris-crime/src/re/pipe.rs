@@ -368,12 +368,102 @@ impl CrimeRe {
         }
     }
 
+    /// Log, once each, the draw states no stage implements and count their
+    /// render states. Our choice, not hardware: the drawing is unchanged.
+    fn note_unimplemented(&self, r: &[u32]) {
+        let g = |off: u32| r[(off / 4) as usize];
+        let (dm, dmode) = (g(DRAWMODE), g(BUFMODE_DST));
+        let kind = (g(PRIMITIVE) >> 24) & 3;
+        let gl = dm & draw::GL != 0;
+        if !gl && kind != 2 {
+            if dm & (draw::DEPTH_TEST | draw::STENCIL_TEST) != 0 {
+                self.note(format_args!("depth or stencil test on a 2D command"));
+            }
+            if dm & (draw::TEXTURE | draw::ALPHA_TEST) != 0 {
+                self.note(format_args!("texture or alpha test on a 2D command"));
+            }
+        }
+        if dm & draw::FOG != 0 {
+            let bd = 1u32 << ((dmode >> 8) & 3).min(2);
+            if !gl && kind != 2 {
+                self.note(format_args!("fog on a 2D command"));
+            } else if (dmode >> 4) & 0xf == 0 && Self::narrow(dmode, bd) == Narrow::Word {
+                self.note(format_args!("fog on a colour index buffer"));
+            }
+        }
+        if dm & (1 << 13) != 0 {
+            self.note(format_args!("draw mode coverage bit 13"));
+        }
+        if gl && kind == 1 && dm & draw::ANTIALIAS_LINE != 0 && dm & draw::LINE_STIPPLE != 0 {
+            self.note(format_args!("stipple on an antialiased line"));
+        }
+        let tests = draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::BLEND | draw::TEXTURE | draw::FOG;
+        if gl && kind != 1 && kind != 2 && dm & draw::POLY_STIPPLE != 0 && dm & draw::OPAQUE_STIPPLE != 0 && dm & tests != 0 {
+            self.note(format_args!("opaque polygon stipple with fragment tests"));
+        }
+        if gl && dm & draw::PIXEL_XFER != 0 && dm & draw::POLY_STIPPLE != 0 && dm & draw::OPAQUE_STIPPLE != 0 {
+            self.note(format_args!("opaque polygon stipple on a pixel transfer"));
+        }
+        if dm & draw::DEPTH_TEST != 0 && g(DEPTH_FUNC) & (1 << 24) != 0 {
+            self.note(format_args!("depth func tag clear (bit 24)"));
+        }
+        if dm & draw::STENCIL_TEST != 0 {
+            let smode = g(STENCIL_MODE);
+            for op in [(smode >> 8) & 15, (smode >> 4) & 15, smode & 15] {
+                if op > 5 {
+                    self.note(format_args!("stencil op {op} (taken as KEEP)"));
+                }
+            }
+            if smode & (1 << 15) != 0 {
+                self.note(format_args!("stencil compare code past 7"));
+            }
+        }
+        let alpha = (g(ALPHA_TEST) >> 8) & 15;
+        if dm & draw::ALPHA_TEST != 0 && alpha > 7 {
+            self.note(format_args!("alpha test code {alpha}"));
+        }
+        if dm & draw::LOGIC_OP != 0 && g(LOGIC_OP) > 15 {
+            self.note(format_args!("logic op code past 15"));
+        }
+        if dm & draw::BLEND != 0 {
+            let f = g(BLEND_FUNC);
+            let (op, src, dst) = ((f >> 8) & 15, (f >> 4) & 15, f & 15);
+            if op > 4 {
+                self.note(format_args!("blend op {op}"));
+            }
+            // MIN and MAX take no factors.
+            let factors = !matches!(op, 1 | 2);
+            if factors && src > 12 {
+                self.note(format_args!("blend source factor {src}"));
+            }
+            if factors && dst > 11 {
+                self.note(format_args!("blend destination factor {dst}"));
+            }
+        }
+        if dm & draw::TEXTURE != 0 && gl {
+            let mode = g(TEX_MODE);
+            let (typ, depth) = ((mode >> 20) & 15, (mode >> 18) & 3);
+            if !Texture::supported(typ, depth) {
+                self.note(format_args!("texture kind {typ} depth {depth} (drawn untextured)"));
+            }
+        }
+    }
+
     pub(super) fn pixel_pipe(&self) {
         crate::pf_scope!(crate::perfetto::events::RE_PRIM, self.drawn.load(std::sync::atomic::Ordering::Relaxed));
         self.drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let r = self.regs.lock().unwrap();
         let g = |off: u32| r[(off / 4) as usize];
         let (dm, prim) = (g(DRAWMODE), g(PRIMITIVE));
+        // A standing state must not cost a lock a primitive: look again only
+        // for a new render state, or a kind it has not drawn yet.
+        let dirty = self.state_dirty.load(std::sync::atomic::Ordering::Relaxed);
+        let seen = if dirty { 0 } else { self.noted_kinds.load(std::sync::atomic::Ordering::Relaxed) };
+        let kind = 1 << ((prim >> 24) & 3);
+        if seen & kind == 0 {
+            self.note_unimplemented(&r);
+            self.noted_kinds.store(seen | kind, std::sync::atomic::Ordering::Relaxed);
+        }
         // A transfer to or from a linear buffer reads the linear TLB and the
         // transfer registers: it runs on the registers themselves.
         if dm & draw::PIXEL_XFER != 0 && (prim >> 24) & 3 == 3 {

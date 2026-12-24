@@ -234,6 +234,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2: fog applies to GL lines.
 - O2: `glDrawPixels` and `glCopyPixels` take fog, texturing, the alpha, depth and stencil tests, blending,
   dithering and polygon stipple.
+- O2: `re notes` lists draw states the renderer does not implement.
 
 ### Machines
 

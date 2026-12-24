@@ -588,15 +588,7 @@ impl CrimeRe {
         // Texture (draw mode bit 15): s/q and t/q from the same start
         // point as the colours, modulating them (perfly's texture
         // function; the others are not modelled yet).
-        let tex = if dm & draw::TEXTURE != 0 {
-            let t = Texture::from_regs(r);
-            if t.is_none() {
-                self.note(format_args!("texture mode {:#x} (drawn untextured)", g(TEX_MODE)));
-            }
-            t
-        } else {
-            None
-        };
+        let tex = if dm & draw::TEXTURE != 0 { Texture::from_regs(r) } else { None };
         let s64r = |off: u32| (((g(off) as u64) << 32) | g(off + 4) as u64) as i64;
         let s32r = |off: u32| g(off) as i32 as i64;
         // The library writes a point's texture starts and no slopes; what
@@ -628,14 +620,6 @@ impl CrimeRe {
         // to 0xffffff, and the X server uses C for the overlay.
         // The stencil buffer is the depth buffer's top byte.
         let zs = ZsTest::new(r);
-        if zs.stencil {
-            let smode = g(STENCIL_MODE);
-            for op in [(smode >> 8) & 15, (smode >> 4) & 15, smode & 15] {
-                if op > 5 {
-                    self.note(format_args!("stencil op {op} (taken as KEEP)"));
-                }
-            }
-        }
         let mut f = TriFrag {
             dst,
             dmode,

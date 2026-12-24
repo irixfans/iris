@@ -245,6 +245,8 @@ pub struct CrimeRe {
     /// Versions started, for `re status`.
     state_versions: std::sync::atomic::AtomicU64,
     state_dirty: std::sync::atomic::AtomicBool,
+    /// The primitive kinds `note_unimplemented` has seen under this state.
+    noted_kinds: std::sync::atomic::AtomicU32,
     /// Memory, through the ppmem window: the engine draws without the
     /// memory's lock, as the CPU reads and writes it. Only the engine's
     /// thread takes this.
@@ -323,6 +325,7 @@ impl CrimeRe {
             states: RasterCell::new(state::StateRing::new()),
             state_versions: std::sync::atomic::AtomicU64::new(0),
             state_dirty: std::sync::atomic::AtomicBool::new(true),
+            noted_kinds: Default::default(),
             // Built in place: by way of the stack, a debug build's 1 MB
             // ring overflows a 2 MB test thread.
             // SAFETY: a zeroed GFifo is what `GFifo::new` returns.

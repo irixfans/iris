@@ -2327,3 +2327,48 @@ fn the_level_of_detail_follows_the_real_o2() {
     }
     assert!(lod(0.5) <= 0);
 }
+
+/// Draw states no stage implements are counted, whatever draws them.
+#[test]
+fn an_unimplemented_draw_state_is_counted() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let (point, line, rect) = (0u32, 1u32 << 24, 3u32 << 24);
+    let gl = draw::GL | 0x70;
+    type Case<'a> = (u32, u32, &'a [(u32, u32)], &'a str);
+    let cases: &[Case] = &[
+        (0x70 | draw::DEPTH_TEST, rect, &[], "depth or stencil test on a 2D command"),
+        (0x70 | draw::TEXTURE, rect, &[], "texture or alpha test on a 2D command"),
+        (0x70 | draw::FOG, rect, &[], "fog on a 2D command"),
+        (gl | draw::FOG, point, &[(BUFMODE_DST, 0x200)], "fog on a colour index buffer"),
+        (gl | 1 << 13, rect, &[], "draw mode coverage bit 13"),
+        (gl | draw::ANTIALIAS_LINE | draw::LINE_STIPPLE, line, &[], "stipple on an antialiased line"),
+        (gl | draw::POLY_STIPPLE | draw::OPAQUE_STIPPLE | draw::BLEND, rect, &[], "opaque polygon stipple with fragment tests"),
+        (gl | draw::DEPTH_TEST, rect, &[(DEPTH_FUNC, 1 << 24)], "depth func tag clear (bit 24)"),
+        (gl | draw::STENCIL_TEST, rect, &[(STENCIL_MODE, 0x0000_7600)], "stencil op 6 (taken as KEEP)"),
+        (gl | draw::STENCIL_TEST, rect, &[(STENCIL_MODE, 0x0000_f000)], "stencil compare code past 7"),
+        (gl | draw::ALPHA_TEST, rect, &[(ALPHA_TEST, 0x800)], "alpha test code 8"),
+        (gl | draw::LOGIC_OP, rect, &[(LOGIC_OP, 16)], "logic op code past 15"),
+        (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x500)], "blend op 5"),
+        (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x0d0)], "blend source factor 13"),
+        (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x00c)], "blend destination factor 12"),
+        (gl | draw::TEXTURE, rect, &[(TEX_MODE, 3 << 20 | 1 << 18)], "texture kind 3 depth 1 (drawn untextured)"),
+        (gl | draw::TEXTURE, line, &[(TEX_MODE, 4 << 20 | 2 << 18)], "texture kind 4 depth 2 (drawn untextured)"),
+        (gl | draw::PIXEL_XFER | draw::POLY_STIPPLE | draw::OPAQUE_STIPPLE, rect, &[], "opaque polygon stipple on a pixel transfer"),
+    ];
+    for &(dm, prim, regs, want) in cases {
+        re.write32(base + BUFMODE_DST, 0x220);
+        for &(reg, v) in regs {
+            re.write32(base + reg, v);
+        }
+        re.write32(base + DRAWMODE, dm);
+        re.write32(base + (PRIMITIVE | 0x800), prim);
+        assert!(re.unhandled().contains_key(want), "{want}: {:?}", re.unhandled());
+    }
+    // A standing state is noted once, not once a primitive.
+    let want = "texture kind 4 depth 2 (drawn untextured)";
+    let once = re.unhandled()[want];
+    (0..50).for_each(|_| re.write32(base + (PRIMITIVE | 0x800), line));
+    assert_eq!(re.unhandled()[want], once);
+}
