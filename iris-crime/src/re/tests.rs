@@ -1246,6 +1246,29 @@ fn a_textured_gl_rectangle_shows_its_texel() {
     assert_eq!(reds8(&ram, 2), [255; 8]);
 }
 
+/// GL points and rectangles are fogged by the start factor alone, whatever
+/// the slopes hold: glRect and fogged points drew unfogged.
+#[test]
+fn a_fogged_gl_point_and_rectangle_take_the_start_factor() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + FOG_COLOR, 0x1020_3000);
+    re.write32(base + FOG_FS, 128 << 12);
+    re.write32(base + FOG_DFDX, 40 << 12);
+    re.write32(base + FOG_DFDY, 40 << 12);
+    re.write32(base + DRAWMODE, 0x0040_4070);
+    gl_rect(&re, (0, 0), (7, 3), 0xc864_00ff);
+    let want = CrimeRe::fog_rgb(0x1020_3000, 128 << 12, [200, 100, 0, 255]).map(|c| c as u8);
+    for x in [0, 7] {
+        assert_eq!(&ram.bytes(0x0100_0000 + 2 * 512 + x * 4, 3), &want[..3], "x {x}");
+    }
+    re.write32(base + PRIMITIVE, 0);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write64(base + TRI_V0 + 0x800, (gl(3) as u64) << 32 | gl(5) as u64);
+    assert_eq!(&ram.bytes(0x0100_0000 + 5 * 512 + 3 * 4, 3), &want[..3]);
+}
+
 /// A flat colour-index GL triangle stores FG's index as it stands, as
 /// gr_osview's bars ask (FG 2 into a pixel-type-0 buffer).
 #[test]

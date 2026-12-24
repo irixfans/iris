@@ -595,11 +595,14 @@ impl CrimeRe {
         // Fog (draw mode bit 14), after texturing, from the same start
         // point: see `fog_rgb`. IRIX leaves it to the hardware for
         // textured triangles; untextured ones arrive with the fog
-        // already in their vertex colours.
-        let fog = triangle && dm & draw::FOG != 0;
+        // already in their vertex colours. A point or rectangle takes the
+        // start alone (spec 7.3.7.1).
         // Alpha test and blending need the colour as RGBA; neither
         // applies to colour index (pixel type 0).
         let rgb_dst = (dmode >> 4) & 0xf != 0 || half || b332;
+        // No software fogs a colour index, so points and rectangles do not.
+        let fog = dm & draw::FOG != 0 && (triangle || rgb_dst);
+        let fog_slope = |off: u32| if triangle { g(off) as i32 as i64 } else { 0 };
         let atest = dm & draw::ALPHA_TEST != 0 && rgb_dst;
         let blend = dm & draw::BLEND != 0 && rgb_dst && (dst.bd == 4 || nar != Narrow::Word);
         // Depth: Z0 and its gradients are 64-bit 25.12 (high word
@@ -641,7 +644,7 @@ impl CrimeRe {
             ks: if flags & 1 != 0 { 16 } else { 1 },
             kt: if flags & 2 != 0 { 16 } else { 1 },
             fog,
-            fogp: Plane { v0: g(FOG_FS) as i32 as i64, dx: g(FOG_DFDX) as i32 as i64, dy: g(FOG_DFDY) as i32 as i64 },
+            fogp: Plane { v0: g(FOG_FS) as i32 as i64, dx: fog_slope(FOG_DFDX), dy: fog_slope(FOG_DFDY) },
             fog_colour: g(FOG_COLOR),
             atest,
             blend,
