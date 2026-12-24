@@ -229,7 +229,7 @@ fn a_snapshot_of_another_display_board_is_refused() {
     use crate::ident::DisplayBoard::{Dg5_2, Dg5_2Gvo, Dg5_8};
     let fitted = |display| {
         let host = TestHost::new();
-        Kona::new(crate::KonaConfig::default().with_display(Some(display)), host.clone(), host, test_status(), None).unwrap()
+        Kona::new(crate::KonaConfig::default().with_display(Some(display)).unwrap(), host.clone(), host, test_status(), None).unwrap()
     };
     for (from, into) in [(Dg5_2, Dg5_8), (Dg5_8, Dg5_2), (Dg5_2, Dg5_2Gvo)] {
         let a = fitted(from);
