@@ -573,7 +573,7 @@ impl CrimeRe {
         // Texture (draw mode bit 15): s/q and t/q from the same start
         // point as the colours, modulating them (perfly's texture
         // function; the others are not modelled yet).
-        let tex = if (triangle || point) && dm & draw::TEXTURE != 0 {
+        let tex = if dm & draw::TEXTURE != 0 {
             let t = Texture::from_regs(r);
             if t.is_none() {
                 self.note(format_args!("texture mode {:#x} (drawn untextured)", g(TEX_MODE)));

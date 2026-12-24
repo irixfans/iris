@@ -1231,6 +1231,21 @@ fn a_textured_gl_point_takes_its_texel_at_level_zero() {
     assert_eq!(&ram.bytes(0x0100_0000 + 512 + 8, 3), &[255, 0, 0]);
 }
 
+/// A textured GL rectangle (a wide textured point) shows the texture.
+#[test]
+fn a_textured_gl_rectangle_shows_its_texel() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    levelled_map(&re, &ram);
+    // A wide point's rectangle has every slope written zero.
+    re.write64(base + TEX_DSQDX, 0);
+    re.write64(base + TEX_DTQDY, 0);
+    re.write32(base + DRAWMODE, 0x0040_8070);
+    gl_rect(&re, (0, 0), (7, 3), 0x5500_00ff);
+    assert_eq!(reds8(&ram, 2), [255; 8]);
+}
+
 /// A flat colour-index GL triangle stores FG's index as it stands, as
 /// gr_osview's bars ask (FG 2 into a pixel-type-0 buffer).
 #[test]
