@@ -565,7 +565,14 @@ impl CrimeRe {
         // GL points and rectangles with fragment work are flat triangle fragments;
         // an opaque polygon stipple needs the plain fill's two colours.
         let two_colour = dm & draw::POLY_STIPPLE != 0 && dm & draw::OPAQUE_STIPPLE != 0;
-        let fragments = dm & draw::GL != 0 && dm & (draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::BLEND) != 0 && !two_colour;
+        let mut stages = draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::BLEND;
+        // A textured point is one fragment of the texture (inferred): the
+        // line kernel would take its level of detail from stale slopes.
+        let textured_point = (prim >> 24) & 3 == 0 && dm & draw::TEXTURE != 0;
+        if textured_point {
+            stages |= draw::TEXTURE;
+        }
+        let fragments = dm & draw::GL != 0 && dm & stages != 0 && !two_colour;
 
         match (prim >> 24) & 3 {
             // A shaded GL point: a line from the vertex to itself, so it
@@ -577,7 +584,7 @@ impl CrimeRe {
             // redraws the copied values as points that write Z. So does a
             // blended one: antialiased points arrive as one point per pixel
             // with the coverage in FG's alpha.
-            0 if dm & draw::GL != 0 && dm & (draw::SHADE | draw::DEPTH_TEST | draw::BLEND) != 0 && (dst.bd == 4 || Self::narrow(g(BUFMODE_DST), dst.bd) != Narrow::Word) => {
+            0 if dm & draw::GL != 0 && !textured_point && dm & (draw::SHADE | draw::DEPTH_TEST | draw::BLEND) != 0 && (dst.bd == 4 || Self::narrow(g(BUFMODE_DST), dst.bd) != Narrow::Word) => {
                 let (f, acc) = Self::gl_line(r, dst, ox, oy, false, true, stipple_out, self.take_acc());
                 Some((Kernel::Line(f), Walk::Acc(acc), clip))
             }

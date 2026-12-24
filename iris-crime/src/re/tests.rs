@@ -1187,6 +1187,50 @@ fn a_gl_rectangle_takes_the_fragment_tests_and_blends() {
     assert_eq!(&reds8(&ram, 7)[1..4], &[0, 0, 0x55]);
 }
 
+/// A mipmapped RGBA8 map with red, green and blue levels, REPLACE, at its
+/// first texel, with the slopes a shrunk primitive would leave behind.
+fn levelled_map(re: &TestRe, ram: &O2Memory) {
+    let base = 0x1500_0000;
+    re.write64(base + TLB_TEX + 8 * 23, (0x8060u64 << 48) | (0x8061u64 << 32));
+    let cols: [[u8; 4]; 3] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+    for (level, (tile, off)) in [(0x60usize, 0usize), (0x61, 0x8000), (0x60, 0xc000)].into_iter().enumerate() {
+        let n = 64u32 >> level;
+        for y in 0..n {
+            for x in 0..n {
+                ram.write((tile << 16) + off + subtile_offset(x * 4, y) as usize, &cols[level]);
+            }
+        }
+    }
+    re.write32(base + TEX_MODE, 0x0129_1917);
+    re.write64(base + TEX_FORMAT, 0x0000_4466_03ff_03ff);
+    re.write64(base + TEX_SQ0, 16384 << 12);
+    re.write64(base + TEX_TQ0, 16384 << 12);
+    re.write32(base + TEX_Q0, 1 << 12);
+    re.write64(base + TEX_DSQDX, 1024 << 12);
+    re.write64(base + TEX_DTQDY, 1024 << 12);
+}
+
+/// A textured GL point shows its texel from level 0, blended or not:
+/// IRIX's GL sends a textured point of width 1 to the engine.
+#[test]
+fn a_textured_gl_point_takes_its_texel_at_level_zero() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    levelled_map(&re, &ram);
+    re.write32(base + PRIMITIVE, 0);
+    re.write32(base + FG, 0x5500_00ff);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    let point = |x: u32| re.write64(base + TRI_V0 + 0x800, (gl(x) as u64) << 32 | gl(1) as u64);
+    re.write32(base + DRAWMODE, 0x0040_8070);
+    point(1);
+    re.write32(base + DRAWMODE, 0x0040_8470);
+    re.write32(base + BLEND_FUNC, 0x10);
+    point(2);
+    assert_eq!(&ram.bytes(0x0100_0000 + 512 + 4, 3), &[255, 0, 0]);
+    assert_eq!(&ram.bytes(0x0100_0000 + 512 + 8, 3), &[255, 0, 0]);
+}
+
 /// A flat colour-index GL triangle stores FG's index as it stands, as
 /// gr_osview's bars ask (FG 2 into a pixel-type-0 buffer).
 #[test]

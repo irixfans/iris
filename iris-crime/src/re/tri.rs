@@ -517,6 +517,7 @@ impl CrimeRe {
         let (ddx, ddy) = ([grad(0), grad(1), grad(4), grad(5)], [grad(2), grad(3), grad(6), grad(7)]);
         // Points and rectangles are always flat (spec 7.3.7.1).
         let triangle = (prim >> 24) & 3 == 2;
+        let point = (prim >> 24) & 3 == 0;
         // Shading off (draw mode bit 16 clear): flat FG, as points and
         // rectangles always are; the shade registers then hold
         // whatever the last shaded primitive left (perfly's textured
@@ -572,7 +573,7 @@ impl CrimeRe {
         // Texture (draw mode bit 15): s/q and t/q from the same start
         // point as the colours, modulating them (perfly's texture
         // function; the others are not modelled yet).
-        let tex = if triangle && dm & draw::TEXTURE != 0 {
+        let tex = if (triangle || point) && dm & draw::TEXTURE != 0 {
             let t = Texture::from_regs(r);
             if t.is_none() {
                 self.note(format_args!("texture mode {:#x} (drawn untextured)", g(TEX_MODE)));
@@ -583,6 +584,10 @@ impl CrimeRe {
         };
         let s64r = |off: u32| (((g(off) as u64) << 32) | g(off + 4) as u64) as i64;
         let s32r = |off: u32| g(off) as i32 as i64;
+        // The library writes a point's texture starts and no slopes; what
+        // the registers still hold is another primitive's.
+        let slope = |off: u32| if point { 0 } else { s64r(off) };
+        let qslope = |off: u32| if point { 0 } else { s32r(off) };
         // A coordinate the driver scaled down to fit the engine's
         // range (s, t past about 16 maps) is flagged here, bit 0 for
         // s and bit 1 for t, and read 16 times its register value.
@@ -630,9 +635,9 @@ impl CrimeRe {
             dither,
             plain: tex.is_none() && !fog,
             tex,
-            sq: Plane { v0: s64r(TEX_SQ0), dx: s64r(TEX_DSQDX), dy: s64r(TEX_DSQDY) },
-            tq: Plane { v0: s64r(TEX_TQ0), dx: s64r(TEX_DTQDX), dy: s64r(TEX_DTQDY) },
-            qp: Plane { v0: s32r(TEX_Q0), dx: s32r(TEX_DQDX), dy: s32r(TEX_DQDY) },
+            sq: Plane { v0: s64r(TEX_SQ0), dx: slope(TEX_DSQDX), dy: slope(TEX_DSQDY) },
+            tq: Plane { v0: s64r(TEX_TQ0), dx: slope(TEX_DTQDX), dy: slope(TEX_DTQDY) },
+            qp: Plane { v0: s32r(TEX_Q0), dx: qslope(TEX_DQDX), dy: qslope(TEX_DQDY) },
             ks: if flags & 1 != 0 { 16 } else { 1 },
             kt: if flags & 2 != 0 { 16 } else { 1 },
             fog,

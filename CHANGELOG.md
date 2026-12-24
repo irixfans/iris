@@ -228,6 +228,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   returns stale pixels for the part outside it. Indigo2 and Octane.
 - O2: GL lines and shaded points take the stencil and alpha tests, and antialiased lines the stencil test.
 - O2: GL rectangles and flat points take the depth, stencil, alpha and blend stages.
+- O2: textured GL points show their texel instead of the flat colour.
 
 ### Machines
 
