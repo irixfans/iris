@@ -494,6 +494,11 @@ impl CrimeRe {
         Some((self.tri_frag(r, dst, v), edges))
     }
 
+    /// A GL point's or rectangle's fragment state, its planes anchored at pixel (x, y).
+    pub(super) fn flat_frag(&self, r: &PipeRegs, dst: Buf, x: i32, y: i32) -> TriFrag {
+        self.tri_frag(r, dst, [(64 * x as i64, 64 * y as i64); 3])
+    }
+
     /// A triangle's fragment state from its registers and its vertices
     /// (1/64 pixel, window offset applied).
     pub(super) fn tri_frag(&self, r: &PipeRegs, dst: Buf, v: [(i64, i64); 3]) -> TriFrag {
@@ -510,11 +515,13 @@ impl CrimeRe {
             if frac >= 12 { v >> (frac - 12) } else { v << (12 - frac) }
         };
         let (ddx, ddy) = ([grad(0), grad(1), grad(4), grad(5)], [grad(2), grad(3), grad(6), grad(7)]);
+        // Points and rectangles are always flat (spec 7.3.7.1).
+        let triangle = (prim >> 24) & 3 == 2;
         // Shading off (draw mode bit 16 clear): flat FG, as points and
         // rectangles always are; the shade registers then hold
         // whatever the last shaded primitive left (perfly's textured
         // hubcaps: FG white, R0 negative).
-        let smooth = dm & draw::SHADE != 0;
+        let smooth = triangle && dm & draw::SHADE != 0;
         let shaded = smooth && (0..8).any(|i| g(SHADE_GRAD + 4 * i) != 0);
         // The start point the driver gives every attribute (colour,
         // depth, texture) for: the vertex the traversal begins at,
@@ -565,7 +572,7 @@ impl CrimeRe {
         // Texture (draw mode bit 15): s/q and t/q from the same start
         // point as the colours, modulating them (perfly's texture
         // function; the others are not modelled yet).
-        let tex = if dm & draw::TEXTURE != 0 {
+        let tex = if triangle && dm & draw::TEXTURE != 0 {
             let t = Texture::from_regs(r);
             if t.is_none() {
                 self.note(format_args!("texture mode {:#x} (drawn untextured)", g(TEX_MODE)));
@@ -584,7 +591,7 @@ impl CrimeRe {
         // point: see `fog_rgb`. IRIX leaves it to the hardware for
         // textured triangles; untextured ones arrive with the fog
         // already in their vertex colours.
-        let fog = dm & draw::FOG != 0;
+        let fog = triangle && dm & draw::FOG != 0;
         // Alpha test and blending need the colour as RGBA; neither
         // applies to colour index (pixel type 0).
         let rgb_dst = (dmode >> 4) & 0xf != 0 || half || b332;

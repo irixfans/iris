@@ -1099,6 +1099,16 @@ fn gl_target(re: &TestRe) -> u32 {
     base
 }
 
+/// A GL rectangle from (x0, y0) to (x1, y1), both included, in FG.
+fn gl_rect(re: &TestRe, (x0, y0): (u32, u32), (x1, y1): (u32, u32), fg: u32) {
+    let base = 0x1500_0000;
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write32(base + PRIMITIVE, 0x0302_0000);
+    re.write32(base + FG, fg);
+    re.write64(base + TRI_V0, (gl(x0) as u64) << 32 | gl(y0) as u64);
+    re.write64(base + (TRI_V0 + 8) + 0x800, (gl(x1) as u64) << 32 | gl(y1) as u64);
+}
+
 /// Red of the first eight pixels of row `y` of `gl_target`.
 fn reds8(ram: &O2Memory, y: usize) -> Vec<u8> {
     (0..8).map(|x| ram.bytes(0x0100_0000 + y * 512 + x * 4, 1)[0]).collect()
@@ -1125,6 +1135,56 @@ fn an_antialiased_line_takes_the_stencil_test() {
     let drawn: Vec<bool> = reds8(&ram, 1).iter().map(|&r| r != 0).collect();
     assert_eq!(drawn, [false, false, true, true, true, false, false, false]);
     assert_eq!(ram.bytes(0x0110_0000 + 512 + 8, 1), [2]);
+}
+
+/// GL rectangles take the depth, stencil, alpha and blend stages. IRIX's
+/// GL clears depth with one, and drew none of it.
+#[test]
+fn a_gl_rectangle_takes_the_fragment_tests_and_blends() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let word = |x: usize, y: usize| u32::from_be_bytes(ram.bytes(0x0110_0000 + y * 512 + x * 4, 4).try_into().unwrap());
+    for x in 0..8 {
+        ram.write(0x0110_0000 + 512 + x * 4, &(if x < 4 { 0x10u32 } else { 0xff_ffff }).to_be_bytes());
+    }
+    // Depth LESS at 0x80, written.
+    re.write32(base + DRAWMODE, 0x0040_0176);
+    re.write32(base + DEPTH_FUNC, 1 << 25);
+    re.write64(base + DEPTH_Z0, 0x80 << 12);
+    gl_rect(&re, (0, 0), (7, 3), 0x1100_00ff);
+    assert_eq!(reds8(&ram, 1), [0, 0, 0, 0, 0x11, 0x11, 0x11, 0x11]);
+    assert_eq!((word(1, 1), word(5, 1)), (0x10, 0x80));
+    // Stencil ALWAYS, REPLACE with 5.
+    re.write32(base + DRAWMODE, 0x0040_0171);
+    re.write32(base + STENCIL_MODE, 0x05ff_7002);
+    gl_rect(&re, (0, 4), (7, 4), 0x2200_00ff);
+    assert_eq!(word(3, 4) >> 24, 5);
+    // Alpha GREATER 0x80.
+    re.write32(base + DRAWMODE, 0x0040_0970);
+    re.write32(base + ALPHA_TEST, 0x480);
+    gl_rect(&re, (0, 5), (7, 5), 0x3300_0040);
+    gl_rect(&re, (0, 6), (7, 6), 0x3300_00c0);
+    assert_eq!((reds8(&ram, 5)[2], reds8(&ram, 6)[2]), (0, 0x33));
+    // Blend ONE, ONE, on a rectangle and a point.
+    re.write32(base + DRAWMODE, 0x0040_0570);
+    re.write32(base + BLEND_FUNC, 0x11);
+    gl_rect(&re, (0, 6), (7, 6), 0x1100_0000);
+    assert_eq!(reds8(&ram, 6)[2], 0x44);
+    // Points, unshaded: stencil NEVER, then the alpha test.
+    let point = |x: u32, fg: u32| {
+        let gl = |c: u32| 0x4800_0000 | (c * 64);
+        re.write32(base + PRIMITIVE, 0);
+        re.write32(base + FG, fg);
+        re.write64(base + TRI_V0 + 0x800, (gl(x) as u64) << 32 | gl(7) as u64);
+    };
+    re.write32(base + DRAWMODE, 0x0040_0171);
+    re.write32(base + STENCIL_MODE, 0x01ff_0000);
+    point(1, 0x5500_00ff);
+    re.write32(base + DRAWMODE, 0x0040_0970);
+    point(2, 0x5500_0040);
+    point(3, 0x5500_00c0);
+    assert_eq!(&reds8(&ram, 7)[1..4], &[0, 0, 0x55]);
 }
 
 /// A flat colour-index GL triangle stores FG's index as it stands, as

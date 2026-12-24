@@ -562,6 +562,11 @@ impl CrimeRe {
         let clip = Clip::new(r, mem);
         let paint = PaintFrag::new(r, dst);
 
+        // GL points and rectangles with fragment work are flat triangle fragments;
+        // an opaque polygon stipple needs the plain fill's two colours.
+        let two_colour = dm & draw::POLY_STIPPLE != 0 && dm & draw::OPAQUE_STIPPLE != 0;
+        let fragments = dm & draw::GL != 0 && dm & (draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::BLEND) != 0 && !two_colour;
+
         match (prim >> 24) & 3 {
             // A shaded GL point: a line from the vertex to itself, so it
             // takes the shade colour, blending and a double-pix half as GL
@@ -575,6 +580,12 @@ impl CrimeRe {
             0 if dm & draw::GL != 0 && dm & (draw::SHADE | draw::DEPTH_TEST | draw::BLEND) != 0 && (dst.bd == 4 || Self::narrow(g(BUFMODE_DST), dst.bd) != Narrow::Word) => {
                 let (f, acc) = Self::gl_line(r, dst, ox, oy, false, true, stipple_out, self.take_acc());
                 Some((Kernel::Line(f), Walk::Acc(acc), clip))
+            }
+            0 if fragments => {
+                let f = self.flat_frag(r, dst, x0, y0);
+                let mut acc = self.take_acc();
+                acc.add(x0, y0, 0, true);
+                Some((Kernel::Tri(f), Walk::Acc(acc), clip))
             }
             // Point.
             0 => {
@@ -677,7 +688,8 @@ impl CrimeRe {
                 } else {
                     let stipple = (dm & draw::POLY_STIPPLE != 0).then_some(((smode >> 24) & 0x1f, (smode >> 16) & 0x1f, pattern));
                     let opaque = dm & draw::OPAQUE_STIPPLE != 0;
-                    Some((Kernel::Paint(paint), Walk::Rect { rect: (xa, ya, xb, yb), stipple, opaque }, clip))
+                    let kernel = if fragments { Kernel::Tri(self.flat_frag(r, dst, x0, y0)) } else { Kernel::Paint(paint) };
+                    Some((kernel, Walk::Rect { rect: (xa, ya, xb, yb), stipple, opaque }, clip))
                 }
             }
             // Triangles: `CrimeRe::triangle` (re/tri.rs).
