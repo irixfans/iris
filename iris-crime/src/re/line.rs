@@ -24,11 +24,12 @@ pub(super) struct LineFrag {
     blend: bool,
     func: u32,
     konst: u32,
-    depth: bool,
-    zmask: bool,
+    atest: bool,
+    afunc: u32,
+    aref: u32,
+    zs: ZsTest,
     z0: i64,
     dz: i64,
-    zfunc: u32,
     pub(super) aa: bool,
     /// Antialias.cov: the coverage of the first (15:8) and last (7:0)
     /// pixels, in 1/64.
@@ -103,7 +104,7 @@ impl LineFrag {
     /// coverage (`AA_COVERAGE`) per pixel.
     pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8, cov: &[u8; 64]) {
         let cbase = block_base(r, mem, self.dst, b);
-        let zbase = if self.depth { block_base(r, mem, ZBUF, b) } else { None };
+        let zbase = if self.zs.on() { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
         if let (Some(j), Some(co)) = (&self.jit, cbase) {
             if let Some(zo) = if j.zbuf() { zbase } else { Some(0) } {
@@ -140,17 +141,14 @@ impl LineFrag {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn plot<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: u32, y: u32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3], dmaj: i64, co: Option<usize>, zo: Option<usize>) {
-        if self.depth {
+        // GL order, as for triangles: the alpha test before the buffer.
+        if self.atest && !CrimeRe::alpha_pass(self.afunc, self.aref, ca) {
+            return;
+        }
+        if self.zs.on() {
             let zs = ((self.z0 + dmaj * self.dz) >> 12).clamp(0, 0xff_ffff) as u32;
-            if let Some(zo) = zo {
-                let old = CrimeRe::get_px(mem, zo, 4);
-                let zd = old & 0xff_ffff;
-                if !cmp_fn(self.zfunc, zs, zd) {
-                    return;
-                }
-                if self.zmask && zs != zd {
-                    mem.put_be(zo, 4, (old & 0xff00_0000) | zs);
-                }
+            if zo.is_some_and(|zo| !self.zs.test(mem, zo, zs)) {
+                return;
             }
         }
         let Some(o) = co else { return };
@@ -440,15 +438,16 @@ impl CrimeRe {
             blend: dm & draw::BLEND != 0 && (dst.bd == 4 || nar != Narrow::Word) && (fmt != 0 || half),
             func: g(BLEND_FUNC),
             konst: g(BLEND_CONST),
-            // Depth (draw mode bit 2, write bit 1), as for triangles: the
-            // stencil/depth word through TLB C, Z 25.12 from the first pixel
+            // The alpha test needs an RGB destination, as for triangles.
+            atest: dm & draw::ALPHA_TEST != 0 && (fmt != 0 || nar != Narrow::Word),
+            afunc: (g(ALPHA_TEST) >> 8) & 7,
+            aref: g(ALPHA_TEST) & 0xff,
+            // Depth and stencil through TLB C, Z 25.12 from the first pixel
             // with the slope along the major axis (the driver zeroes the
             // other).
-            depth: dm & draw::DEPTH_TEST != 0,
-            zmask: dm & draw::DEPTH_MASK != 0,
+            zs: ZsTest::new(r),
             z0: r64(DEPTH_Z0),
             dz: if steep { r64(DEPTH_DZDY) } else { r64(DEPTH_DZDX) },
-            zfunc: (g(DEPTH_FUNC) >> 25) & 7,
             aa,
             ends: g(AA_COV),
             tex: if dm & draw::TEXTURE != 0 { Texture::from_regs(r) } else { None },
@@ -562,7 +561,9 @@ impl LineFrag {
             steep: self.steep,
             dither: CrimeRe::dithers(dm) && self.nar != Narrow::Word,
             blend: self.blend.then_some((self.func & 0xfff) as u16),
-            depth: self.depth.then_some((self.zfunc as u8, self.zmask)),
+            atest: self.atest.then_some(self.afunc as u8),
+            depth: self.zs.key().0,
+            stencil: self.zs.key().1,
             aa: self.aa,
             tex,
         };

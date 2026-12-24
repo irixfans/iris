@@ -45,7 +45,7 @@ use tiles::*;
 use bins::*;
 use block::*;
 use line::*;
-use tri::{cmp_fn, div_floor, gl_fixed, Edges, Plane, TriFrag, ZBUF};
+use tri::{cmp_fn, div_floor, gl_fixed, Edges, Plane, TriFrag, ZsTest, ZBUF};
 use texture::tex_coord;
 
 /// A GL vertex coordinate: 13.6 fixed point in the low 23 bits (CRIME 1.5

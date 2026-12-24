@@ -1033,6 +1033,100 @@ fn stencil_ops_follow_the_driver_s_numbering() {
     assert_eq!((st(2), px(2)), (0, 2));
 }
 
+/// GL lines and shaded points take the stencil and alpha tests: gl_lines
+/// drew through both.
+#[test]
+fn a_gl_line_and_a_shaded_point_take_the_stencil_and_alpha_tests() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = 0x1500_0000;
+    re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+    re.write64(base + TLB_A + 0x400, (0x8000u64 | 0x110) << 48);
+    re.write32(base + BUFMODE_DST, 0x220);
+    re.write64(base + SCISSOR, 0x1000_1000);
+    re.write32(base + STENCIL_MASK, 0xff);
+    // Stencil 1 at columns 2 to 4 of rows 1 and 2.
+    for row in [1, 2] {
+        for x in 2..5 {
+            ram.write(0x0110_0000 + row * 512 + x * 4, &[1, 0, 0, 0]);
+        }
+    }
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    let line = |y: u32, fg: u32| {
+        re.write32(base + PRIMITIVE, 0x0100_0000);
+        re.write32(base + FG, fg);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(y) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(7) as u64) << 32 | gl(y) as u64);
+    };
+    let point = |x: u32, y: u32, fg: u32| {
+        re.write32(base + PRIMITIVE, 0);
+        re.write32(base + FG, fg);
+        re.write64(base + TRI_V0 + 0x800, (gl(x) as u64) << 32 | gl(y) as u64);
+    };
+    let row = |y: usize| -> Vec<u8> { (0..8).map(|x| ram.bytes(0x0100_0000 + y * 512 + x * 4, 1)[0]).collect() };
+    let st = |x: usize, y: usize| ram.bytes(0x0110_0000 + y * 512 + x * 4, 1)[0];
+    // Stencil EQUAL 1; INCR where it passes.
+    re.write32(base + DRAWMODE, 0x0040_0171);
+    re.write32(base + STENCIL_MODE, 0x01ff_2003);
+    line(1, 0x5500_00ff);
+    assert_eq!(row(1), [0, 0, 0x55, 0x55, 0x55, 0, 0, 0]);
+    assert_eq!((st(1, 1), st(2, 1)), (0, 2));
+    // A shaded point (its colour is FG): inside the mark and outside it.
+    re.write32(base + DRAWMODE, 0x0041_0171);
+    point(2, 2, 0x6600_00ff);
+    point(6, 2, 0x6600_00ff);
+    assert_eq!(row(2), [0, 0, 0x66, 0, 0, 0, 0, 0]);
+    // Alpha GREATER 0x80, on a line and a point.
+    re.write32(base + DRAWMODE, 0x0040_0970);
+    re.write32(base + ALPHA_TEST, 0x480);
+    line(3, 0x7700_0040);
+    line(4, 0x7700_00c0);
+    assert_eq!((row(3)[1], row(4)[1]), (0, 0x77));
+    re.write32(base + DRAWMODE, 0x0041_0970);
+    point(1, 5, 0x8800_0040);
+    point(2, 5, 0x8800_00c0);
+    assert_eq!((row(5)[1], row(5)[2]), (0, 0x88));
+}
+
+/// A GL target: colour tile 0x100 through TLB A, depth and stencil tile
+/// 0x110 through TLB C, RGBA.
+fn gl_target(re: &TestRe) -> u32 {
+    let base = 0x1500_0000;
+    re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+    re.write64(base + TLB_A + 0x400, (0x8000u64 | 0x110) << 48);
+    re.write32(base + BUFMODE_DST, 0x220);
+    re.write32(base + STENCIL_MASK, 0xff);
+    base
+}
+
+/// Red of the first eight pixels of row `y` of `gl_target`.
+fn reds8(ram: &O2Memory, y: usize) -> Vec<u8> {
+    (0..8).map(|x| ram.bytes(0x0100_0000 + y * 512 + x * 4, 1)[0]).collect()
+}
+
+/// The library leaves the stencil test on for an antialiased line.
+#[test]
+fn an_antialiased_line_takes_the_stencil_test() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    for x in 2..5 {
+        ram.write(0x0110_0000 + 512 + x * 4, &[1, 0, 0, 0]);
+    }
+    re.write32(base + AA_COV, 0x4040);
+    // Stencil EQUAL 1, INCR.
+    re.write32(base + DRAWMODE, 0x0040_1171);
+    re.write32(base + STENCIL_MODE, 0x01ff_2003);
+    re.write32(base + PRIMITIVE, 0x0100_0000);
+    re.write32(base + FG, 0xff00_00ff);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(1) as u64);
+    re.write64(base + (TRI_V0 + 8) + 0x800, (gl(8) as u64) << 32 | gl(1) as u64);
+    let drawn: Vec<bool> = reds8(&ram, 1).iter().map(|&r| r != 0).collect();
+    assert_eq!(drawn, [false, false, true, true, true, false, false, false]);
+    assert_eq!(ram.bytes(0x0110_0000 + 512 + 8, 1), [2]);
+}
+
 /// A flat colour-index GL triangle stores FG's index as it stands, as
 /// gr_osview's bars ask (FG 2 into a pixel-type-0 buffer).
 #[test]

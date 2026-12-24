@@ -215,8 +215,10 @@ pub(in crate::re) struct LineKey {
     /// Major axis y.
     pub steep: bool,
     pub dither: bool,
+    pub atest: Option<u8>,
     pub blend: Option<u16>,
     pub depth: Option<(u8, bool)>,
+    pub stencil: Option<[u8; 4]>,
     pub aa: bool,
     pub tex: Option<TexKey>,
 }
@@ -254,7 +256,7 @@ impl Key {
     fn zbuf(&self) -> bool {
         match self {
             Key::Tri(k) => k.depth.is_some() || k.stencil.is_some(),
-            Key::Line(k) => k.depth.is_some(),
+            Key::Line(k) => k.depth.is_some() || k.stencil.is_some(),
             Key::Paint(_) => false,
             #[cfg(any(test, feature = "test-support"))]
             Key::StProbe => false,

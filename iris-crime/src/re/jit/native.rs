@@ -768,7 +768,7 @@ unsafe fn tri_pixel(k: TriKey, m: M, px: &Planes, carry: &mut Carry, x: i64, y: 
         }
     }
     if k.depth.is_some() || k.stencil.is_some() {
-        if !unsafe { depth_stencil(k, m, px.z, row512, col, zo) } {
+        if !unsafe { depth_stencil((k.depth, k.stencil), m, px.z, row512, col, zo) } {
             return;
         }
     }
@@ -838,7 +838,7 @@ fn sop(op: u8, sv: i64, sref: i64, swmask: i64) -> i64 {
 /// `E::depth_stencil`: the stencil and depth tests and writes; whether the
 /// fragment goes on.
 #[inline(always)]
-unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64) -> bool {
+unsafe fn depth_stencil((depth, stencil): (Option<(u8, bool)>, Option<[u8; 4]>), m: M, zv: i64, row512: i64, col: i64, zo: i64) -> bool {
     let s = m.s;
     let zs = clamp(zv >> 12, 0, 0xff_ffff);
     let zg = add(add(zo, row512), shl(col, 2));
@@ -848,7 +848,7 @@ unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64
     let zd = old & 0xff_ffff;
     let sref = s.sref as i64;
     let swmask = s.swmask as i64;
-    if let Some([sfunc, fail, _, _]) = k.stencil {
+    if let Some([sfunc, fail, _, _]) = stencil {
         let svmask = s.svmask as i64;
         if !cmp(sfunc, sref & svmask, sd & svmask) {
             let sn = sop(fail, sd, sref, swmask);
@@ -858,11 +858,11 @@ unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64
             return false;
         }
     }
-    let zpass = match k.depth {
+    let zpass = match depth {
         Some((f, _)) => cmp(f, zs, zd),
         None => true,
     };
-    let sn = match k.stencil {
+    let sn = match stencil {
         Some([_, _, zfail, pass]) => {
             if zpass {
                 sop(pass, sd, sref, swmask)
@@ -872,7 +872,7 @@ unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64
         }
         None => sd,
     };
-    let z = match k.depth {
+    let z = match depth {
         Some((_, true)) if zpass => zs,
         _ => zd,
     };
@@ -942,17 +942,15 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
             cl[3] = ushr(mul(udiv(mul(cl[3], cv), 255), endc), 6);
         }
         // `LineFrag::plot`.
-        if let Some((zf, zw)) = k.depth {
-            let zs = clamp(at(&c.zp, d) >> 12, 0, 0xff_ffff);
-            let zg = add(add(zo, shl(row, 9)), shl(col, 2));
-            // SAFETY (loads and stores): the block's depth word.
-            let old = unsafe { m.load_px(zg, 4) };
-            let zd = old & 0xff_ffff;
-            if !cmp(zf, zs, zd) {
+        if let Some(f) = k.atest {
+            if !cmp(f, cl[3], s.aref as i64) {
                 continue;
             }
-            if zw && zs != zd {
-                unsafe { m.store_px(zg, 4, (old & 0xff00_0000) | zs) };
+        }
+        if k.depth.is_some() || k.stencil.is_some() {
+            // SAFETY: the block's depth word.
+            if !unsafe { depth_stencil((k.depth, k.stencil), m, at(&c.zp, d), shl(row, 9), col, zo) } {
+                continue;
             }
         }
         let (pa, n) = pixel_at_rc(k.out, co, shl(row, 9), col);

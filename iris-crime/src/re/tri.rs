@@ -87,16 +87,8 @@ pub(super) struct TriFrag {
     aref: u32,
     bfunc: u32,
     bconst: u32,
-    depth: bool,
-    zmask: bool,
+    zs: ZsTest,
     zp: Plane,
-    zfunc: u32,
-    stencil: bool,
-    smode: u32,
-    sref: u32,
-    svmask: u32,
-    sfunc: u32,
-    swmask: u32,
     /// Whether any pixel needs the RGBA colour (rather than `colour_at`).
     needs_rgba: bool,
     /// The compiled kernel for this pipeline, when there is one.
@@ -105,6 +97,98 @@ pub(super) struct TriFrag {
 
 /// The depth/stencil buffer: 32-bit words through TLB C.
 pub(super) const ZBUF: Buf = Buf { tlb: TLB_A + 0x400, bd: 4 };
+
+/// The depth and stencil tests on a buffer word (stencil 31:24, Z 23:0).
+pub(super) struct ZsTest {
+    pub(super) depth: bool,
+    zmask: bool,
+    zfunc: u32,
+    pub(super) stencil: bool,
+    smode: u32,
+    sref: u32,
+    svmask: u32,
+    sfunc: u32,
+    swmask: u32,
+}
+
+impl ZsTest {
+    pub(super) fn new<R: RegFile + ?Sized>(r: &R) -> ZsTest {
+        let g = |off: u32| r[(off / 4) as usize];
+        let (dm, smode) = (g(DRAWMODE), g(STENCIL_MODE));
+        ZsTest {
+            depth: dm & draw::DEPTH_TEST != 0,
+            zmask: dm & draw::DEPTH_MASK != 0,
+            zfunc: (g(DEPTH_FUNC) >> 25) & 7,
+            stencil: dm & draw::STENCIL_TEST != 0,
+            smode,
+            sref: smode >> 24,
+            svmask: (smode >> 16) & 0xff,
+            sfunc: (smode >> 12) & 7,
+            swmask: g(STENCIL_MASK) & 0xff,
+        }
+    }
+
+    /// Whether either test reads the buffer.
+    pub(super) fn on(&self) -> bool {
+        self.depth || self.stencil
+    }
+
+    /// The kernel keys' depth and stencil fields.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn key(&self) -> (Option<(u8, bool)>, Option<[u8; 4]>) {
+        let m = self.smode;
+        (
+            self.depth.then_some((self.zfunc as u8, self.zmask)),
+            self.stencil.then_some([self.sfunc as u8, ((m >> 8) & 15) as u8, ((m >> 4) & 15) as u8, (m & 15) as u8]),
+        )
+    }
+
+    /// Ops in libGLcore's order (__glCrmPassStencilMode): KEEP, ZERO, REPLACE,
+    /// INCR, DECR, INVERT; INCR and DECR saturate. Through the write mask.
+    fn sop(&self, op: u32, s: u32) -> u32 {
+        let v = match op {
+            1 => 0,
+            2 => self.sref & 0xff,
+            3 => (s + 1).min(255),
+            4 => s.saturating_sub(1),
+            5 => !s & 0xff,
+            _ => s,
+        };
+        (s & !self.swmask) | (v & self.swmask)
+    }
+
+    /// Test depth `zs` against the word at `zo` and update it; false drops the
+    /// fragment. GL order, stencil first: which test fails picks the op.
+    #[inline(always)]
+    pub(super) fn test(&self, mem: &mut RamWindow, zo: usize, zs: u32) -> bool {
+        let old = CrimeRe::get_px(mem, zo, 4);
+        let (sd, zd) = (old >> 24, old & 0xff_ffff);
+        // Depth alone first: the stencil ops cost lines 6% more instructions.
+        if !self.stencil {
+            let zpass = !self.depth || cmp_fn(self.zfunc, zs, zd);
+            if zpass && self.depth && self.zmask && zs != zd {
+                mem.put_be(zo, 4, sd << 24 | zs);
+            }
+            return zpass;
+        }
+        let smode = self.smode;
+        // GL: the reference, masked, against the stored value.
+        if !cmp_fn(self.sfunc, self.sref & self.svmask, sd & self.svmask) {
+            let s = self.sop((smode >> 8) & 15, sd);
+            if s != sd {
+                mem.put_be(zo, 4, s << 24 | zd);
+            }
+            return false;
+        }
+        let zpass = !self.depth || cmp_fn(self.zfunc, zs, zd);
+        let s = self.sop(if zpass { smode & 15 } else { (smode >> 4) & 15 }, sd);
+        let z = if zpass && self.depth && self.zmask { zs } else { zd };
+        if s != sd || z != zd {
+            mem.put_be(zo, 4, s << 24 | z);
+        }
+        zpass
+    }
+}
 
 impl TriFrag {
     /// Channel `k` at pixel (x, y): its stepped value's integer part, clamped.
@@ -219,27 +303,10 @@ impl TriFrag {
         }
     }
 
-    /// The ops in libGLcore's order (__glCrmPassStencilMode): KEEP, ZERO,
-    /// REPLACE, INCR, DECR, INVERT; INCR and DECR saturate as in GL 1.1.
-    /// Through the write mask. mirrors' floor mark, ALWAYS and INCR
-    /// (0x01ff7333) into a cleared buffer, had been read as REPLACE, which
-    /// then dropped real REPLACEs (2).
-    fn sop(&self, op: u32, s: u32) -> u32 {
-        let v = match op {
-            1 => 0,
-            2 => self.sref & 0xff,
-            3 => (s + 1).min(255),
-            4 => s.saturating_sub(1),
-            5 => !s & 0xff,
-            _ => s,
-        };
-        (s & !self.swmask) | (v & self.swmask)
-    }
-
     /// The interpreter's block kernel: every fragment of `b`.
     pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8) {
         let cbase = block_base(r, mem, self.dst, b);
-        let zbase = if self.depth || self.stencil { block_base(r, mem, ZBUF, b) } else { None };
+        let zbase = if self.zs.on() { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
         if let (Some(j), Some(co)) = (&self.jit, cbase) {
             if let Some(zo) = if j.zbuf() { zbase } else { Some(0) } {
@@ -263,31 +330,10 @@ impl TriFrag {
         if self.atest && !CrimeRe::alpha_pass(self.afunc, self.aref, src.unwrap()[3]) {
             return;
         }
-        // GL order: the stencil test, then depth; the stencil op is chosen
-        // by which of them failed.
-        if self.depth || self.stencil {
+        if self.zs.on() {
             let zs = (self.zp.at(px - self.rx, py - self.ry) >> 12).clamp(0, 0xff_ffff) as u32;
-            if let Some(zo) = zo {
-                let old = CrimeRe::get_px(mem, zo, 4);
-                let (sd, zd) = (old >> 24, old & 0xff_ffff);
-                let smode = self.smode;
-                // GL: the reference, masked, against the stored value.
-                if self.stencil && !cmp_fn(self.sfunc, self.sref & self.svmask, sd & self.svmask) {
-                    let s = self.sop((smode >> 8) & 15, sd);
-                    if s != sd {
-                        mem.put_be(zo, 4, s << 24 | zd);
-                    }
-                    return;
-                }
-                let zpass = !self.depth || cmp_fn(self.zfunc, zs, zd);
-                let s = if self.stencil { self.sop(if zpass { smode & 15 } else { (smode >> 4) & 15 }, sd) } else { sd };
-                let z = if zpass && self.depth && self.zmask { zs } else { zd };
-                if s != sd || z != zd {
-                    mem.put_be(zo, 4, s << 24 | z);
-                }
-                if !zpass {
-                    return;
-                }
+            if zo.is_some_and(|zo| !self.zs.test(mem, zo, zs)) {
+                return;
             }
         }
         let Some(o) = co else { return };
@@ -551,9 +597,9 @@ impl CrimeRe {
         // contexts load C with their depth buffer, the MTE clears it
         // to 0xffffff, and the X server uses C for the overlay.
         // The stencil buffer is the depth buffer's top byte.
-        let stencil = dm & draw::STENCIL_TEST != 0;
-        let smode = g(STENCIL_MODE);
-        if stencil {
+        let zs = ZsTest::new(r);
+        if zs.stencil {
+            let smode = g(STENCIL_MODE);
             for op in [(smode >> 8) & 15, (smode >> 4) & 15, smode & 15] {
                 if op > 5 {
                     self.note(format_args!("stencil op {op} (taken as KEEP)"));
@@ -591,16 +637,8 @@ impl CrimeRe {
             aref: g(ALPHA_TEST) & 0xff,
             bfunc: g(BLEND_FUNC),
             bconst: g(BLEND_CONST),
-            depth: dm & draw::DEPTH_TEST != 0,
-            zmask: dm & draw::DEPTH_MASK != 0,
+            zs,
             zp: Plane { v0: s64r(DEPTH_Z0), dx: s64r(DEPTH_DZDX), dy: s64r(DEPTH_DZDY) },
-            zfunc: (g(DEPTH_FUNC) >> 25) & 7,
-            stencil,
-            smode,
-            sref: smode >> 24,
-            svmask: (smode >> 16) & 0xff,
-            sfunc: (smode >> 12) & 7,
-            swmask: g(STENCIL_MASK) & 0xff,
             needs_rgba: atest || blend || dither || fog,
             jit: None,
         };
@@ -623,7 +661,6 @@ impl TriFrag {
         use super::jit::{Ctx, CtxPlane, Key, TriKey};
         let g = |off: u32| r[(off / 4) as usize];
         let dm = g(DRAWMODE);
-        let smode = self.smode;
         *ctx = Ctx::default();
         let tex = self.tex.as_ref().map(|t| t.jit_key(r));
         let nar = if self.b332 { Narrow::Byte332(self.b332_off) } else if self.half { Narrow::Half(self.half_off) } else { Narrow::Word };
@@ -636,8 +673,8 @@ impl TriFrag {
             fog: self.fog,
             atest: self.atest.then_some(self.afunc as u8),
             blend: self.blend.then_some((self.bfunc & 0xfff) as u16),
-            depth: self.depth.then_some((self.zfunc as u8, self.zmask)),
-            stencil: self.stencil.then_some([self.sfunc as u8, ((smode >> 8) & 15) as u8, ((smode >> 4) & 15) as u8, (smode & 15) as u8]),
+            depth: self.zs.key().0,
+            stencil: self.zs.key().1,
             tex,
         };
         let pl = |p: &Plane| CtxPlane { v0: p.v0, dx: p.dx, dy: p.dy };
