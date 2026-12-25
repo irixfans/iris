@@ -673,10 +673,10 @@ impl CrimeRe {
         };
         f.cref = f.channels(rx, ry);
         // A flat colour-index triangle (pixel type 0) takes its index
-        // from FG as it stands, the low byte, as points, lines and
+        // from FG as it stands, its low bits, as points, lines and
         // rectangles do: read as RGBA it is the red channel, FG >> 24,
         // which drew gr_osview's index-2 bars as index 0.
-        f.flat = if (dmode >> 4) & 0xf == 0 && !smooth { fgc } else { f.pack(f.cref) };
+        f.flat = if (dmode >> 4) & 0xf == 0 && !smooth { fgc & Self::ci_form(dmode).1 } else { f.pack(f.cref) };
         f
     }
 
