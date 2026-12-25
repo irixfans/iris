@@ -813,7 +813,9 @@ impl CrimeRe {
                     );
                     None
                 } else {
-                    let stipple = (dm & draw::POLY_STIPPLE != 0).then_some(((smode >> 24) & 0x1f, (smode >> 16) & 0x1f, pattern));
+                    // The pattern counts from the rectangle's left end, clipped or not.
+                    let skipped = (xa as i32 - x0.min(x1)) as u32;
+                    let stipple = (dm & draw::POLY_STIPPLE != 0).then_some((((smode >> 24) & 0x1f) + skipped, (smode >> 16) & 0x1f, pattern));
                     let opaque = dm & draw::OPAQUE_STIPPLE != 0;
                     let kernel = if fragments { Kernel::Tri(self.flat_frag(r, dst, x0, y0)) } else { Kernel::Paint(paint) };
                     Some((kernel, Walk::Rect { rect: (xa, ya, xb, yb), stipple, opaque }, clip))

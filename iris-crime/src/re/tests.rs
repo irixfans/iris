@@ -2499,6 +2499,27 @@ fn a_smooth_colour_index_steps_on_alpha() {
     });
 }
 
+/// A stippled rectangle takes its pattern from its own left end, also
+/// where that is off the screen; an opaque one's zeros are BG.
+#[test]
+fn a_rectangle_s_stipple_starts_at_its_left_end() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, 0x78 | draw::POLY_STIPPLE | draw::OPAQUE_STIPPLE);
+    re.write32(base + STIPPLE_MODE, 0x001f_0000);
+    re.write32(base + FG, 0x1100_00ff);
+    re.write32(base + BG, 0x2200_00ff);
+    re.write32(base + STIPPLE_PATTERN, 0x9000_0000);
+    // Columns -3 to 12 of row 1: bit 3 of the pattern falls on column 0.
+    re.write32(base + WINOFFSET_DST, 0xfffd_0000);
+    re.write32(base + PRIMITIVE, 0x0302_0000);
+    re.write32(base + VERTEX_0, 1);
+    re.write32(base + (VERTEX_1 | 0x800), 15 << 16 | 1);
+    re.wait_idle();
+    assert_eq!(reds8(&ram, 1)[..4], [0x11, 0x22, 0x22, 0x22]);
+}
+
 /// Draw states no stage implements are counted, whatever draws them.
 #[test]
 fn an_unimplemented_draw_state_is_counted() {
