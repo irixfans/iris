@@ -446,6 +446,10 @@ impl CrimeRe {
             if !Texture::supported(typ, depth) {
                 self.note(format_args!("texture kind {typ} depth {depth} (drawn untextured)"));
             }
+            // Clamp to border, which nothing shipped asks for.
+            if (mode >> 4) & 3 == 3 || (mode >> 2) & 3 == 3 {
+                self.note(format_args!("texture wrap code 3 (clamped to edge)"));
+            }
         }
     }
 

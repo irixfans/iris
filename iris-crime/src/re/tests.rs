@@ -2395,6 +2395,7 @@ fn an_unimplemented_draw_state_is_counted() {
         (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x0d0)], "blend source factor 13"),
         (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x00c)], "blend destination factor 12"),
         (gl | draw::TEXTURE, rect, &[(TEX_MODE, 3 << 20 | 1 << 18)], "texture kind 3 depth 1 (drawn untextured)"),
+        (gl | draw::TEXTURE, rect, &[(TEX_MODE, 2 << 20 | 1 << 18 | 3 << 4)], "texture wrap code 3 (clamped to edge)"),
         (gl | draw::TEXTURE, line, &[(TEX_MODE, 4 << 20 | 2 << 18)], "texture kind 4 depth 2 (drawn untextured)"),
         (gl | draw::PIXEL_XFER | draw::POLY_STIPPLE | draw::OPAQUE_STIPPLE, rect, &[], "opaque polygon stipple on a pixel transfer"),
     ];
