@@ -789,6 +789,7 @@ unsafe fn tri_pixel(k: TriKey, m: M, px: &Planes, carry: &mut Carry, x: i64, y: 
         Some(cl) if k.dither => pack_at(k.out, x, y, cl, frac(k, px)),
         Some(cl) => pack(k.out, cl),
         None if !k.shaded && k.tex.is_none() => c.flat as i64,
+        None if k.out.ptype == 0 && k.tex.is_none() && !k.fog => ushr(px.shade[3], c.ci_shift as i64) & c.ci_mask as i64,
         None => pack(k.out, unsafe { tri_rgba(k, m, px, carry, cin) }),
     };
     unsafe { put(m, k.out, at, n, colour) };
@@ -912,6 +913,9 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
         } else {
             (wide4(c.cref), [8; 3])
         };
+        if k.smooth && k.out.ptype == 0 {
+            cl = [ushr(at(&c.shade[3], d), c.ci_shift as i64) & c.ci_mask as i64, 0, 0, 0];
+        }
         if let Some(t) = k.tex {
             // `LineFrag::texel`: nothing where q's divider value is 0.
             let qv = at(&c.qp, d);

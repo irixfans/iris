@@ -19,6 +19,8 @@ pub(super) struct LineFrag {
     dc: [i64; 4],
     flat: [u32; 4],
     fmt: u32,
+    /// A colour index's (shift, mask) on the alpha stepper.
+    ci: (u32, u32),
     nar: Narrow,
     half_off: usize,
     blend: bool,
@@ -56,6 +58,10 @@ impl LineFrag {
     fn colour_after(&self, k: i64) -> [u32; 4] {
         if !self.smooth {
             return self.flat;
+        }
+        // A colour index is on the alpha stepper, not clamped; `pack` takes it from red.
+        if self.fmt == 0 {
+            return [((self.c0[3] + self.dc[3] * k) >> self.ci.0) as u32 & self.ci.1, 0, 0, 0];
         }
         [0, 1, 2, 3].map(|i| ((self.c0[i] + self.dc[i] * k) >> 12).clamp(0, 255) as u32)
     }
@@ -453,6 +459,7 @@ impl CrimeRe {
             // A colour index is FG's low bits, which `pack` takes from red.
             flat: [if fmt == 0 { fgw & Self::ci_form(g(BUFMODE_DST)).1 } else { fgw >> 24 }, (fgw >> 16) & 0xff, (fgw >> 8) & 0xff, fgw & 0xff],
             fmt,
+            ci: Self::ci_form(g(BUFMODE_DST)),
             nar,
             half_off: if let Narrow::Half(o) = nar { o } else { 0 },
             blend: dm & draw::BLEND != 0 && (dst.bd == 4 || nar != Narrow::Word) && (fmt != 0 || half),
@@ -596,6 +603,7 @@ impl LineFrag {
         };
         let pl = |v0: i64, dx: i64| CtxPlane { v0, dx, dy: 0 };
         ctx.rx = self.s0 as i64;
+        (ctx.ci_shift, ctx.ci_mask) = self.ci;
         ctx.s1 = self.s1 as i64;
         ctx.ends = self.ends;
         ctx.shade = std::array::from_fn(|k| pl(self.c0[k], self.dc[k]));

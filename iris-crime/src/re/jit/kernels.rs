@@ -39,6 +39,8 @@ struct TriInv {
     fogc: [Value; 4],
     sten: StencilInv,
     tex: Option<TexInv>,
+    /// A colour index's shift and mask, for a shaded one.
+    index: Option<(Value, Value)>,
 }
 
 /// The stencil test's values (`SCtx`), the reference also masked.
@@ -95,7 +97,8 @@ impl E<'_> {
         let fogc = if k.fog { self.sld32x4(crm_soff!(fogc)) } else { [z; 4] };
         let sten = self.stencil_inv(k.stencil.is_some());
         let tex = k.tex.map(|t| self.tex_inv(t));
-        TriInv { shade, z: zi, fog: fogi, st, cref, flat, aref, bconst, fogc, sten, tex }
+        let index = (k.shaded && k.out.ptype == 0 && k.tex.is_none() && !k.fog).then(|| (self.ld32(crm_off!(ci_shift)), self.ld32(crm_off!(ci_mask))));
+        TriInv { shade, z: zi, fog: fogi, st, cref, flat, aref, bconst, fogc, sten, tex, index }
     }
 
     fn stencil_inv(&mut self, on: bool) -> StencilInv {
@@ -365,6 +368,11 @@ impl E<'_> {
             }
             Some(c) => self.pack(c),
             None if !k.shaded && k.tex.is_none() => inv.flat,
+            None if inv.index.is_some() => {
+                let ((shift, mask), alpha) = (inv.index.unwrap(), shade_v.unwrap()[3]);
+                let v = self.b.ins().ushr(alpha, shift);
+                self.b.ins().band(v, mask)
+            }
             None => {
                 let c = rgba(self);
                 self.pack(c)
@@ -513,6 +521,12 @@ impl E<'_> {
             } else {
                 (flat, [e.c(8); 3])
             };
+            if k.smooth && k.out.ptype == 0 {
+                let (shift, mask) = (e.ld32(crm_off!(ci_shift)), e.ld32(crm_off!(ci_mask)));
+                let v = at(e, shade[3], d);
+                let v = e.b.ins().ushr(v, shift);
+                c = [e.b.ins().band(v, mask), z, z, z];
+            }
             if let Some(t) = &tex {
                 // `LineFrag::texel`: nothing where q's divider value is 0.
                 let qv = at(e, tp[2], d);
