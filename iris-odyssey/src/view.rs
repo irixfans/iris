@@ -163,6 +163,17 @@ impl View {
             _ => self.len(),
         }
     }
+
+    /// What the field stores for word `w`.
+    #[inline(always)]
+    fn value(&self, w: u32) -> u64 {
+        match self.kind {
+            Kind::Coded(_) => self.field().store(w),
+            Kind::Z24 => w as u64 & 0xff_ffff,
+            Kind::Byte => w as u64 & 0xff,
+            _ => w as u64,
+        }
+    }
 }
 
 /// A surface as a draw mark's store: its first byte, its pitch in tiles
@@ -269,13 +280,21 @@ impl Rows {
     #[inline(always)]
     pub fn store_word(&self, x: i32, y: i32, w: u32) {
         let Some(a) = self.v.offset(x, y) else { return };
-        let v = match self.v.kind {
-            Kind::Coded(_) => self.v.field().store(w),
-            Kind::Z24 => w as u64 & 0xff_ffff,
-            Kind::Byte => w as u64 & 0xff,
-            _ => w as u64,
-        };
-        self.mem.store(a, self.v.value_len(), v);
+        self.mem.store(a, self.v.value_len(), self.v.value(w));
+    }
+
+    /// `store_word` for each of `words` from (x, y) along the row.
+    pub fn store_row(&self, x: i32, y: i32, words: &[u32]) {
+        let x = x as i64;
+        let (x0, x1) = (x.max(0), (x + words.len() as i64).min(self.v.width as i64));
+        if self.v.kind == Kind::None || y < 0 || y as u32 >= self.v.height || x0 >= x1 {
+            return;
+        }
+        let len = self.v.value_len();
+        for (px, &w) in (x0 as i32..).zip(&words[(x0 - x) as usize..(x1 - x) as usize]) {
+            self.mem.store_quiet(self.v.addr(px, y), len, self.v.value(w));
+        }
+        self.mem.mark_written();
     }
 
     #[inline(always)]
@@ -309,12 +328,7 @@ impl Rows {
         if self.v.kind == Kind::None || y < 0 || y as u32 >= self.v.height || x0 > x1 {
             return;
         }
-        let v = match self.v.kind {
-            Kind::Coded(_) => self.v.field().store(w),
-            Kind::Z24 => w as u64 & 0xff_ffff,
-            Kind::Byte => w as u64 & 0xff,
-            _ => w as u64,
-        };
+        let v = self.v.value(w);
         let len = self.v.value_len();
         // Tile row segments (16 pixels) whose words the field fills
         // whole or by a fixed merge store as slice runs; anything else
@@ -444,5 +458,46 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "(len, log2, at, base, fills wrong of 1056): {bad:?}");
+    }
+
+    /// store_row() leaves what a store of each pixel leaves, memory and dirty map, and with one
+    /// word all along what fill() leaves, for every field position, start and length.
+    #[test]
+    fn a_row_is_its_pixels_stores_and_in_one_colour_a_fill() {
+        let noise: Vec<u64> = (0..1u64 << 12).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)).collect();
+        let mut m = [(); 3].map(|_| Vram::new(1 << 15));
+        m.iter_mut().for_each(|m| m.track_dirty());
+        let [row, one, fill] = m.each_mut().map(|m| m.ptr());
+        let texel = |bytes| Codec::Texel { bytes, field: FIELD_FOUR };
+        let colours: Vec<u32> = (0..32u32).map(|i| i.wrapping_mul(0x0123_4567) ^ 0x89ab_cdef).collect();
+        let same = |a: VramPtr, b: VramPtr| a.words(0, noise.len()) == b.words(0, noise.len()) && a.take_dirty_runs() == b.take_dirty_runs();
+        for (codec, len) in [(Codec::Byte, 1u8), (texel(2), 2), (texel(4), 4), (Codec::Lanes, 6), (Codec::Byte, 3)] {
+            for log2 in 0..=5u8 {
+                for at in (0..1u8 << log2).filter(|at| at + len <= 1 << log2 && at % 8 + len <= 8) {
+                    let end = 2 * 256u64 << log2;
+                    for base in [0x100u32, (((1u64 << 15) - end) / UNIT) as u32] {
+                        let s = Surface::new(base, 2, log2);
+                        let v = if len == 3 { View::of(&s, at, Kind::Z24, 16) } else { View::colour(&s, Field { at, codec }, 16) };
+                        for (x0, x1) in (0..32usize).flat_map(|a| (a..32).map(move |b| (a, b))) {
+                            let what = || format!("len {len} stride {} at {at} base {base:#x} x {x0}..={x1}", 1 << log2);
+                            let reset = || [row, one, fill].iter().for_each(|p| {
+                                p.write_words_untracked(0, &noise);
+                                p.clear_dirty();
+                            });
+                            reset();
+                            Rows::new(row, v).store_row(x0 as i32, 15, &colours[x0..=x1]);
+                            for x in x0..=x1 {
+                                Rows::new(one, v).store_word(x as i32, 15, colours[x]);
+                            }
+                            assert!(same(row, one), "{}: its pixels", what());
+                            reset();
+                            Rows::new(row, v).store_row(x0 as i32, 15, &vec![0x1234_5678; x1 - x0 + 1]);
+                            Rows::new(fill, v).fill(15, x0 as i32, x1 as i32, 0x1234_5678);
+                            assert!(same(row, fill), "{}: a fill", what());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
