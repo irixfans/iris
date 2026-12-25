@@ -148,7 +148,7 @@ const SNAPSHOT_MACHINE: &str = "o2_ip32";
 pub const O2_PROM_FILE: &str = "ip32prom.rev4.18.bin";
 
 /// The processors an O2 shipped with, the default first.
-pub const CPUS: &[&Part] = &[&parts::R5000_180, &parts::R10000_250, &parts::R12000_400];
+pub const CPUS: &[&Part] = &[&parts::R5000_180, &parts::R10000_250, &parts::R10000_195, &parts::R12000_400];
 
 /// Refuse a file `machine.flash` or `machine.rtc` names that is not the part's size, with its key: it would not be read, and then be
 /// written over. A file found by an older name keeps the older behaviour, a warning.

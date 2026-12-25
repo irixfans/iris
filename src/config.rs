@@ -6051,6 +6051,16 @@ mod tezro_config_tests {
         assert_eq!(fuel.cpu(), &parts::R14000_500);
     }
 
+    /// The O2 takes two R10000s: the bare family name stays the 250 MHz one.
+    #[test]
+    fn an_o2_takes_the_195_mhz_r10000_by_its_full_name() {
+        for (cpu, part) in [("", &parts::R5000_180), ("cpu = \"r10000\"", &parts::R10000_250), ("cpu = \"r10000_195\"", &parts::R10000_195)] {
+            let cfg = MachineConfig::parse_toml(&format!("[machine]\nprofile = \"o2_ip32\"\n{cpu}\n")).unwrap();
+            cfg.validate().unwrap();
+            assert_eq!(cfg.cpu_part(), Ok(part), "{cpu}");
+        }
+    }
+
     /// A part the Tezro lacks is one generic error that names the machine and
     /// the parts it takes, and so is a name that is not a part.
     #[test]
