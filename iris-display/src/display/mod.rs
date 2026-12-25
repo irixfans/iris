@@ -619,13 +619,14 @@ struct Shared {
     slots: Mutex<Vec<Slot>>,
     /// Heads registered since the last step.
     incoming: Mutex<Vec<Slot>>,
-    thread: Mutex<Option<std::thread::Thread>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     spawn: Option<fn(Arc<Shared>)>,
     shutdown: AtomicBool,
     screenshots: AtomicU32,
 }
 
-/// The refresh thread of one machine. Dropping it ends the thread.
+/// The refresh thread of one machine. Dropping it ends the thread and waits
+/// for it.
 pub struct Refresh {
     shared: Arc<Shared>,
 }
@@ -727,7 +728,13 @@ impl Refresh {
 impl Drop for Refresh {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        self.shared.wake();
+        let Some(thread) = self.shared.thread.lock().take() else { return };
+        thread.thread().unpark();
+        // It may hold the last reference to the GPU: dropped while the process
+        // exits, that crashes. The thread itself can also be what drops this.
+        if thread.thread().id() != std::thread::current().id() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -751,7 +758,7 @@ impl Shared {
 
     fn wake(&self) {
         if let Some(t) = self.thread.lock().as_ref() {
-            t.unpark();
+            t.thread().unpark();
         }
     }
 
@@ -764,7 +771,7 @@ impl Shared {
                 .name("Display-Refresh".into())
                 .spawn(move || spawn(shared))
                 .expect("spawn Display-Refresh");
-            *thread = Some(handle.thread().clone());
+            *thread = Some(handle);
         }
     }
 
