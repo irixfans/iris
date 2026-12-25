@@ -2493,3 +2493,45 @@ fn the_fog_factor_gains_one_above_128() {
     gl_rect(&re, (0, 0), (7, 3), 0x8080_80ff);
     assert_eq!(reds8(&ram, 1)[0], 101);
 }
+
+/// An X triangle (DrawMode's GL bit clear) takes the 2D vertex registers:
+/// a diamond, one left of the window, and the clip rectangle.
+#[test]
+fn an_x_triangle_is_drawn_from_the_2d_vertices() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, 0xf << 3);
+    re.write32(base + PRIMITIVE, 0x0200_0000);
+    let drawn = |fg: u32| -> Vec<(usize, usize)> {
+        (0..32).flat_map(|y| (0..32).map(move |x| (x, y)))
+            .filter(|&(x, y)| ram.bytes(0x0100_0000 + y * 512 + 4 * x, 4) == fg.to_be_bytes())
+            .collect()
+    };
+    let tri = |fg: u32, v: [(i32, i32); 3]| {
+        let w = |(x, y): (i32, i32)| (x as u32) << 16 | (y as u32 & 0xffff);
+        re.write32(base + VERTEX_0, w(v[0]));
+        re.write32(base + VERTEX_1, w(v[1]));
+        re.write32(base + VERTEX_2, w(v[2]));
+        re.write32(base + (FG | 0x800), fg);
+    };
+    // Sixteen pixels: rows 7 to 13 from x = 8, widest in the middle.
+    tri(0x0000_0004, [(8, 6), (12, 10), (8, 14)]);
+    let widths = [1, 2, 3, 4, 3, 2, 1];
+    let want: Vec<_> = widths.iter().enumerate().flat_map(|(i, &n)| (8..8 + n).map(move |x| (x, 7 + i))).collect();
+    assert_eq!(drawn(4), want);
+    // -5 is left of the window, not at 65531.
+    tri(0x0000_0005, [(-5, 20), (3, 20), (-5, 28)]);
+    let want: Vec<_> = (0..3).flat_map(|j| (0..3 - j).map(move |x| (x, 20 + j))).collect();
+    assert_eq!(drawn(5), want);
+    // ScrMask 0, inside: columns 8 and 9 of rows 0 to 31.
+    re.write64(base + CLIP_RECT0, 8u64 << 48 | 10 << 16 | 32);
+    re.write32(base + CLIP_MODE, 0x21);
+    tri(0x0000_0006, [(8, 6), (8, 14), (12, 10)]);
+    assert_eq!(drawn(6).len(), 7 + 5);
+    // The stipple's order across a triangle is unknown.
+    assert!(re.unhandled().is_empty(), "{:?}", re.unhandled());
+    re.write32(base + DRAWMODE, 0xf << 3 | draw::POLY_STIPPLE);
+    tri(0x0000_0007, [(8, 6), (12, 10), (8, 14)]);
+    assert!(format!("{:?}", re.unhandled()).contains("stipple on a 2D triangle"), "{:?}", re.unhandled());
+}

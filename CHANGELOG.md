@@ -239,6 +239,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2: `re notes` lists draw states the renderer does not implement.
 - O2: depth values are read in 38 bits; a word with higher bits set no longer clamps to the far plane or to zero.
 - O2: fog uses the specification's factor, one more above 128.
+- O2: the X server's flat triangles are drawn.
 
 ### Machines
 
