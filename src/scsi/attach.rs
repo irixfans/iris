@@ -134,7 +134,7 @@ pub fn attach_from_config(cfg: &MachineConfig, log_prefix: Option<&str>, resolve
         // CI mode isolates each copy-on-write overlay in the temporary
         // directory, so an interactive iris holding one and any number of CI
         // runs can share the image.
-        let ci_overlay = (cfg.ci && dev.overlay && !dev.is_cdrom()).then(|| ScsiDeviceConfig::ci_overlay_path(key));
+        let ci_overlay = (cfg.temporary_overlays() && dev.overlay && !dev.is_cdrom()).then(|| ScsiDeviceConfig::ci_overlay_path(key));
         attach_table(bus, id, &label, dev, ci_overlay.as_deref(), log_prefix)?;
     }
     out.tables.sort_by_key(|t| t.slot);

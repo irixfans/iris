@@ -720,6 +720,28 @@ fn a_ci_run_ignores_an_earlier_runs_overlay() {
     });
 }
 
+/// `ci_keep_overlays` gives a CI run the overlays beside the images, writes
+/// and all.
+#[test]
+fn a_ci_run_can_keep_its_overlays() {
+    let _serial = serial();
+    on_big_stack(|| {
+        let dir = Dir::new("ci-keep");
+        make_images(&dir);
+        let mut cfg = config(Machine::Indy, &dir, true);
+        cfg.ci_keep_overlays = true;
+        let data = vec![0xa5u8; BLOCK];
+        let (id, _) = DISKS.into_iter().find(|(_, kind)| *kind == Kind::RawOverlay).unwrap();
+        let mut m = build(cfg.clone());
+        write_blocks(&mut *m, id, 3, &data);
+        let _ = workstation::stop_and_flush(&mut *m, "test");
+        drop(m);
+        assert!(ci_overlays().is_empty());
+        let mut m = build(cfg);
+        assert_eq!(read_disk(&mut *m, id)[3 * BLOCK..4 * BLOCK], data);
+    });
+}
+
 /// A `--ci-socket` path that names a file other than a socket is refused
 /// and the file kept, and a socket another iris answers on is not taken
 /// over.

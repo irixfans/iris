@@ -33,16 +33,16 @@ pub struct Card {
 }
 
 impl Card {
-    /// The adapter with its loop's disks attached. `ci` is a `--ci` run,
-    /// which keeps each overlay in the temporary directory.
-    pub fn open(disks: &Loop, ci: bool, tm: &Arc<TimerManager>) -> Result<Card, String> {
+    /// The adapter with its loop's disks attached. `temporary_overlays`
+    /// keeps each overlay in the temporary directory.
+    pub fn open(disks: &Loop, temporary_overlays: bool, tm: &Arc<TimerManager>) -> Result<Card, String> {
         let fc = Arc::new(Isp2200::new_at(ADAPTER_INDEX, Isp2200::new_bus(), tm));
         for (&id, &disk) in disks {
             let at = format!("Fibre Channel loop ID {id}");
             if disk.scratch {
                 return Err(format!("{at}: only a plain disk goes on the loop"));
             }
-            let ci_overlay = (ci && disk.overlay).then(|| ScsiDeviceConfig::ci_overlay_path(CI_KEY_BASE + id));
+            let ci_overlay = (temporary_overlays && disk.overlay).then(|| ScsiDeviceConfig::ci_overlay_path(CI_KEY_BASE + id));
             crate::scsi::attach_table(fc.bus(), id, &at, disk, ci_overlay.as_deref(), Some("iris"))?;
         }
         Ok(Card { fc })

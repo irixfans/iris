@@ -71,6 +71,7 @@ pub const SETTINGS: &[Setting] = &[
     s("ci", "true", B, ""),
     s("ci_socket", "\"iris.sock\"", &[], ""),
     s("ci_display", "true", B, ""),
+    s("ci_keep_overlays", "true", B, ""),
     s("nat_subnet", "\"192.168.0.0/24\"", &[], "192.168.0.0/24"),
     s("network.tftp_dir", "\"tftp\"", &[], "no TFTP server"),
     s("network.rsh_dir", "\"rsh\"", &[], "no rsh server"),
