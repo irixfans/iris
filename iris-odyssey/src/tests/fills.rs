@@ -182,3 +182,48 @@ fn an_id_plane_write_changes_the_masked_bits_of_the_pixels_the_window_passes() {
         assert_same_memory(&fill, &pixels, || format!("case {case}: clips {}, id test {:#x}, draw mask {:#x}", c.clips.len(), c.id_compare, c.draw_mask));
     }
 }
+
+/// A solid fill and a clear, whose rows `Rows::fill` stores as runs, each bring the display's next frame.
+#[test]
+fn a_filled_picture_is_composed_again() {
+    use crate::consts::{dispmode, ODSY_GAMMA_BASE, ODSY_GAMMA_GROUP};
+    use crate::pipe::encode::GL_COLOR_BUFFER_BIT;
+    use crate::reader::{Composed, ScanoutReader};
+    // The GPU unit's fills are tested in present.rs.
+    if super::gpu_unit_tests() {
+        return;
+    }
+    let mut s = Bench::empty().board;
+    s.test_screen();
+    for i in 0..0x600u32 {
+        let v = i * 0x3ff / 0x5ff;
+        s.regs().set_lut((ODSY_GAMMA_BASE + i) as usize, v << 20 | v << 10 | v);
+    }
+    for id in 0..dispmode::COUNT {
+        s.regs().set_dispmode(id as usize, 0x0096_4000 | 0xa << 9 | ODSY_GAMMA_GROUP << dispmode::GROUP_SHIFT);
+    }
+    let mut reader = ScanoutReader::default();
+    reader.attach(&s.display);
+    let mut last = Vec::new();
+    let mut look = |what: &str| {
+        assert!(!matches!(reader.update_to(None), Composed::No), "{what}: the display is told");
+        assert!(reader.frame != last, "{what}: the picture changes");
+        last.clone_from(&reader.frame);
+        // Until nothing is left to compose for the stores above.
+        while !matches!(reader.update_to(None), Composed::No) {}
+        assert!(reader.frame == last, "{what}: the first frame has it all");
+    };
+    look("the first frame");
+    // An odd start and end, so the run has both of its half words.
+    s.fill_rect(41, 50, 30, 10, false, 0x20ff_40ff);
+    look("a fill");
+    s.gl_raster(&Bench::clear_op(GL_COLOR_BUFFER_BIT));
+    look("a clear");
+    s.raster.start();
+    let mut op = Bench::clear_op(GL_COLOR_BUFFER_BIT);
+    op.clear_rgba = [0.9, 0.1, 0.5, 1.0];
+    s.gl_raster(&op);
+    s.raster_wait();
+    look("a clear on the tile workers");
+    s.raster.stop();
+}
