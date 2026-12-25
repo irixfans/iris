@@ -2454,6 +2454,51 @@ fn a_flat_colour_index_is_fg_s_low_bits() {
     });
 }
 
+/// A smooth colour index steps on the alpha stepper, 8.12 for CI8 and
+/// 12.8 for CI12, truncated and not clamped: it took the red plane.
+#[test]
+fn a_smooth_colour_index_steps_on_alpha() {
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    on_both_engines(|mode| {
+        for (bufmode, bytes, mask) in CI {
+            let ram = Arc::new(O2Memory::single(32 << 20));
+            let re = TestRe::new(ram.clone());
+            let base = 0x1500_0000;
+            re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+            re.write32(base + BUFMODE_DST, bufmode);
+            re.write32(base + DRAWMODE, 0x0041_0078);
+            // One index below the top, so the third pixel wraps to 0.
+            let one = if mask == 0xff { 1u32 << 12 } else { 1 << 8 };
+            let start = (mask - 1) * one + one / 2;
+            let shade = |alpha: u32, slope: u32| {
+                re.write64(base + SHADE_R, 0x0001_1000);
+                re.write64(base + SHADE_R + 8, alpha as u64);
+                re.write64(base + SHADE_GRAD, 0);
+                re.write64(base + SHADE_GRAD + 16, slope as u64);
+            };
+            let v = |x: u32, y: u32| (gl(x) as u64) << 32 | gl(y) as u64;
+            shade(start, one);
+            re.write32(base + PRIMITIVE, 0x0100_0000);
+            re.write64(base + TRI_V0, v(1, 1));
+            re.write64(base + (TRI_V0 + 8) + 0x800, v(5, 1));
+            re.write32(base + PRIMITIVE, 0x0200_0000);
+            let tri = |y: u32| {
+                re.write64(base + TRI_V0, v(1, y));
+                re.write64(base + TRI_V0 + 8, v(5, y));
+                re.write64(base + (TRI_V0 + 16) + 0x800, v(1, y + 4));
+            };
+            tri(8);
+            // No slopes: the start alone.
+            shade(start, 0);
+            tri(16);
+            re.wait_idle();
+            let row = |y: usize| [1, 2, 3].map(|x| ci_at(&ram, bytes, x, y));
+            let ramp = [mask - 1, mask, 0];
+            assert_eq!((row(1), row(8), row(16)), (ramp, ramp, [mask - 1; 3]), "mode {mode} {bufmode:#x}");
+        }
+    });
+}
+
 /// Draw states no stage implements are counted, whatever draws them.
 #[test]
 fn an_unimplemented_draw_state_is_counted() {

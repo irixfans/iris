@@ -303,6 +303,9 @@ pub(in crate::re) struct Ctx {
     pub bgv: u32,
     pub fgc: [u32; 4],
     pub bgc: [u32; 4],
+    /// A colour index's shift and mask on the alpha stepper.
+    pub ci_shift: u32,
+    pub ci_mask: u32,
 }
 
 /// What a kernel reads of the render state: one per render-state version

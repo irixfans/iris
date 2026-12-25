@@ -355,6 +355,11 @@ impl TriFrag {
                 match own {
                     Some((raw, _)) if self.tex.is_none() => raw,
                     None if self.tex.is_none() && !self.shaded && !self.fog => self.flat,
+                    // A shaded colour index is on the alpha stepper.
+                    None if self.tex.is_none() && !self.fog && (self.dmode >> 4) & 0xf == 0 => {
+                        let (shift, mask) = CrimeRe::ci_form(self.dmode);
+                        (self.shade[3].at(px - self.rx, py - self.ry) >> shift) as u32 & mask
+                    }
                     _ => self.pack(self.rgba_at(r, mem, px, py, rgba)),
                 }
             }
@@ -676,7 +681,12 @@ impl CrimeRe {
         // from FG as it stands, its low bits, as points, lines and
         // rectangles do: read as RGBA it is the red channel, FG >> 24,
         // which drew gr_osview's index-2 bars as index 0.
-        f.flat = if (dmode >> 4) & 0xf == 0 && !smooth { fgc & Self::ci_form(dmode).1 } else { f.pack(f.cref) };
+        let (ci_shift, ci_mask) = Self::ci_form(dmode);
+        f.flat = match ((dmode >> 4) & 0xf, smooth) {
+            (0, false) => fgc & ci_mask,
+            (0, true) => (f.shade[3].v0 >> ci_shift) as u32 & ci_mask,
+            _ => f.pack(f.cref),
+        };
         f
     }
 
@@ -726,6 +736,7 @@ impl TriFrag {
         let pl = |p: &Plane| CtxPlane { v0: p.v0, dx: p.dx, dy: p.dy };
         ctx.rx = self.rx;
         ctx.ry = self.ry;
+        (ctx.ci_shift, ctx.ci_mask) = CrimeRe::ci_form(self.dmode);
         ctx.shade = self.shade.each_ref().map(pl);
         ctx.zp = pl(&self.zp);
         ctx.fogp = pl(&self.fogp);
