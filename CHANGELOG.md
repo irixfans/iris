@@ -32,6 +32,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 - `camera` devices take `fit = "letterbox"` to keep a 16:9 camera's shape.
 - On the Indy, camera detection follows the digital input connection. IRIX capture clients can share one IndyCam field and record at multiple frame sizes.
 
+### Debugging
+
+- The GDB stub reports an error for memory it cannot read, where it returned zeros.
+
 ### Builds
 
 - The emulator is split into workspace crates (CPU, memory, display, each graphics board) and release builds use

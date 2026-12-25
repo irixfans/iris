@@ -9292,4 +9292,24 @@ mod tests {
         // The page has no request in flight.
         assert!(!exec.jitv2_note_arrival(&page), "an unscheduled page is never promoted");
     }
+
+    #[test]
+    fn a_debugger_read_of_unmapped_memory_fails() {
+        // As in test_tlb_instructions, the executor needs a large stack in a debug build.
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                use crate::mips_exec::CpuDevice;
+                use crate::mips_tlb::MipsTlb;
+
+                let (exec, mem) = create_executor_with_tlb(MipsTlb::default());
+                mem.set_word(0x1000, 0x1234_5678);
+                let cpu = Arc::new(crate::mips_exec::MipsCpu::new(exec)).debug_adapter();
+                let mut word = [0u8; 4];
+                assert_eq!(cpu.read_mem(0xffff_ffff_8000_1000, &mut word), Ok(()));
+                assert_eq!(word, [0x12, 0x34, 0x56, 0x78]);
+                assert_eq!(cpu.read_mem(0xffff_ffff_c000_0000, &mut word), Err(()));
+            })
+            .unwrap().join().unwrap();
+    }
 }

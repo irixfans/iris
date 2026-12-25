@@ -248,10 +248,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> CpuDebug
                         buf[i + j] = word_bytes[offset + j];
                     }
                 }
-                Err(_) => {
-                    // Fill with 0 on error rather than aborting the entire read.
-                    for j in 0..to_copy { buf[i + j] = 0; }
-                }
+                Err(_) => return Err(()),
             }
             i += to_copy;
         }
