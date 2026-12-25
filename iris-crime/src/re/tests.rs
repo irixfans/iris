@@ -2535,3 +2535,51 @@ fn an_x_triangle_is_drawn_from_the_2d_vertices() {
     tri(0x0000_0007, [(8, 6), (12, 10), (8, 14)]);
     assert!(format!("{:?}", re.unhandled()).contains("stipple on a 2D triangle"), "{:?}", re.unhandled());
 }
+
+/// Ties on a GL triangle's edges go to the left and top ones, in the
+/// interpreter and in the kernels alike.
+#[test]
+fn a_gl_triangle_takes_top_left_ties() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, draw::GL | 0xf << 3);
+    re.write32(base + PRIMITIVE, 0x0200_0000);
+    re.write32(base + FG, !0);
+    // Vertices in 1/64 pixel; the pixels of one triangle, drawn alone.
+    let drawn = |v: [(u32, u32); 3]| -> Vec<(u32, u32)> {
+        re.wait_idle();
+        for y in 0..32 {
+            ram.write(0x0100_0000 + y * 512, &[0; 128]);
+        }
+        let w = |(x, y): (u32, u32)| (0x4800_0000 | x as u64) << 32 | (0x4800_0000 | y as u64);
+        re.write64(base + TRI_V0, w(v[0]));
+        re.write64(base + TRI_V0 + 8, w(v[1]));
+        re.write64(base + (TRI_V0 + 16) + 0x800, w(v[2]));
+        re.wait_idle();
+        (0..32)
+            .flat_map(|y| (0..32).map(move |x| (x, y)))
+            .filter(|&(x, y)| ram.bytes(0x0100_0000 + (y * 512 + 4 * x) as usize, 4) != [0; 4])
+            .collect()
+    };
+    let px = |x: u32, y: u32| (64 * x, 64 * y);
+    let was = super::jit::mode();
+    for mode in [super::jit::MODE_OFF, super::jit::MODE_SYNC] {
+        super::jit::set_mode(mode);
+        // The top edge is 1/64 above row 1, so its ties are all on the left.
+        let got = drawn([(64, 63), (320, 63), (64, 319)]);
+        assert_eq!(got, [(1, 1), (2, 1), (3, 1), (4, 1), (1, 2), (2, 2), (3, 2), (1, 3), (2, 3), (1, 4)], "mode {mode}");
+        // Mirrored, the vertical edge is a right one and column 15 is left out.
+        let got = drawn([(960, 63), (704, 63), (960, 319)]);
+        assert_eq!(got, [(12, 1), (13, 1), (14, 1), (13, 2), (14, 2), (14, 3)], "mode {mode}");
+        // A square cut along both diagonals and down the middle, then across it.
+        let cut = [[(8, 8), (12, 8), (12, 16)], [(8, 8), (12, 16), (8, 16)], [(12, 8), (16, 8), (16, 16)], [(12, 8), (16, 16), (12, 16)]];
+        for turned in [false, true] {
+            let mut got: Vec<_> = cut.iter().flat_map(|t| drawn(t.map(|(x, y)| if turned { px(y, x) } else { px(x, y) }))).collect();
+            got.sort_by_key(|&(x, y)| (y, x));
+            let want: Vec<_> = (8..16).flat_map(|y| (8..16).map(move |x| (x, y))).collect();
+            assert_eq!(got, want, "mode {mode} turned {turned}");
+        }
+    }
+    super::jit::set_mode(was);
+}

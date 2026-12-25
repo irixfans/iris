@@ -240,6 +240,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2: depth values are read in 38 bits; a word with higher bits set no longer clamps to the far plane or to zero.
 - O2: fog uses the specification's factor, one more above 128.
 - O2: the X server's flat triangles are drawn.
+- O2: a GL triangle gives a sample exactly on an edge to a left or top edge.
 
 ### Machines
 

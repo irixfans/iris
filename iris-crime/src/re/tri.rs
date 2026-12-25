@@ -390,7 +390,7 @@ pub(super) struct Edges {
 impl Edges {
     /// None for a triangle of no area. Vertices in 1/64 pixel, pixel
     /// centres on integers.
-    fn new(v: [(i64, i64); 3], x_mode: bool) -> Option<Edges> {
+    fn new(v: [(i64, i64); 3]) -> Option<Edges> {
         // Signed area, so the edge functions agree in sign inside.
         let area = (v[1].0 - v[0].0) * (v[2].1 - v[0].1) - (v[1].1 - v[0].1) * (v[2].0 - v[0].0);
         if area == 0 {
@@ -399,14 +399,10 @@ impl Edges {
         let s = area.signum();
         // e(X, Y) = s ((b.x - a.x)(Y - a.y) - (b.y - a.y)(X - a.x)) in
         // 1/4096 pixel, X = 64 x, Y = 64 y. A pixel centre exactly on an edge
-        // is drawn for a right or bottom edge in GL, a left or top one in X.
+        // is drawn for a left or top one, an approximation for GL.
         let edge = |a: (i64, i64), b: (i64, i64)| {
             let (dx, dy) = (s * (b.0 - a.0), s * (b.1 - a.1));
-            let top_left = if x_mode {
-                (dy == 0 && dx > 0) || dy < 0
-            } else {
-                (dy == 0 && dx < 0) || dy > 0
-            };
+            let top_left = (dy == 0 && dx > 0) || dy < 0;
             (-dy * 64, dx * 64, -dx * a.1 + dy * a.0 - i64::from(!top_left))
         };
         let ceil64 = |v: i64| -div_floor(-v, 64);
@@ -505,7 +501,7 @@ impl CrimeRe {
         let g = |off: u32| r[(off / 4) as usize];
         let fv = |off: u32| -> (i64, i64) { (gl_fixed(g(off)) + 64 * ox as i64, gl_fixed(g(off + 4)) + 64 * oy as i64) };
         let v = [fv(TRI_V0), fv(TRI_V0 + 8), fv(TRI_V0 + 16)];
-        let edges = Edges::new(v, false)?;
+        let edges = Edges::new(v)?;
         Some((self.tri_frag(r, dst, v), edges))
     }
 
@@ -516,7 +512,7 @@ impl CrimeRe {
             let w = r[(off / 4) as usize];
             (64 * ((w >> 16) as i16 as i64 + ox as i64), 64 * (w as i16 as i64 + oy as i64))
         });
-        Edges::new(v, true)
+        Edges::new(v)
     }
 
     /// A GL point's or rectangle's fragment state, its planes anchored at pixel (x, y).
@@ -758,7 +754,7 @@ mod tests {
         [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])].iter().all(|&(a, b)| {
             let e = s * ((b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0));
             let (dx, dy) = (s * (b.0 - a.0), s * (b.1 - a.1));
-            e > 0 || (e == 0 && ((dy == 0 && dx < 0) || dy > 0))
+            e > 0 || (e == 0 && ((dy == 0 && dx > 0) || dy < 0))
         })
     }
 
@@ -779,7 +775,7 @@ mod tests {
             for p in &mut v {
                 *p = (rnd(60 * 64 / scale) * scale - 4 * 64, rnd(60 * 64 / scale) * scale - 4 * 64);
             }
-            let Some(e) = Edges::new(v, false) else { continue };
+            let Some(e) = Edges::new(v) else { continue };
             for by in (0..64).step_by(8) {
                 for bx in (0..64).step_by(8) {
                     let got = e.block_mask(bx, by).unwrap_or(0) & rect_mask(e.x0, e.y0, e.x1 + 1, e.y1 + 1, bx as i32, by as i32);
