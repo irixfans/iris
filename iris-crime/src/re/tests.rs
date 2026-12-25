@@ -2520,6 +2520,61 @@ fn a_rectangle_s_stipple_starts_at_its_left_end() {
     assert_eq!(reds8(&ram, 1)[..4], [0x11, 0x22, 0x22, 0x22]);
 }
 
+/// glPolygonStipple as IRIX does it: the 32 x 32 pattern is copied from
+/// memory into the stencil byte alone, and triangles test it.
+#[test]
+fn a_polygon_stipple_loaded_into_the_stencil_byte_masks_a_triangle() {
+    let lit = |x: u32, row: u32| (x + 3 * row) % 5 == 0;
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    on_both_engines(|mode| {
+        let ram = Arc::new(O2Memory::single(32 << 20));
+        let re = TestRe::new(ram.clone());
+        let base = gl_target(&re);
+        let (src, page) = (0x1038_f000u32, 0x0050_0000u32);
+        let idx = (src >> 12) & 31;
+        re.write64(base + TLB_LINEAR_A + 8 * (idx / 2), if idx & 1 == 1 { 0x8000_0000 | (page >> 12) as u64 } else { (0x8000_0000 | (page >> 12) as u64) << 32 });
+        for row in 0..32 {
+            for x in 0..32 {
+                ram.write((page + row * 128 + x * 4) as usize, &(if lit(x, row) { 0xff00_0000u32 } else { 0 }).to_be_bytes());
+                ram.write(0x0110_0000 + (row * 512 + x * 4) as usize, &0x0012_3456u32.to_be_bytes());
+            }
+        }
+        // The upload: DrawMode 0x600040, a transfer writing byte 3 of the
+        // depth and stencil buffer, from the top row down.
+        re.write32(base + BUFMODE_SRC, 0x1228);
+        re.write32(base + BUFMODE_DST, 0xa28);
+        re.write32(base + DRAWMODE, 0x0060_0040);
+        re.write32(base + PRIMITIVE, 0x0300_0000);
+        re.write32(base + XFER_STEP_X, 4);
+        re.write32(base + XFER_STEP_ROW, 4);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(31) as u64);
+        re.write64(base + TRI_V0 + 8, (gl(31) as u64) << 32 | gl(0) as u64);
+        re.write32(base + (XFER_SRC | 0x800), src);
+        re.wait_idle();
+        // Stencil EQUAL 0xff, all KEEP.
+        re.write32(base + BUFMODE_DST, 0x220);
+        re.write32(base + STENCIL_MODE, 0xffff_2000);
+        re.write32(base + DRAWMODE, 0x0040_0079);
+        re.write32(base + PRIMITIVE, 0x0200_0000);
+        re.write32(base + FG, 0x7700_00ff);
+        let v = |x: u32, y: u32| (gl(x) as u64) << 32 | gl(y) as u64;
+        re.write64(base + TRI_V0, v(0, 0));
+        re.write64(base + TRI_V0 + 8, v(24, 0));
+        re.write64(base + (TRI_V0 + 16) + 0x800, v(0, 24));
+        re.wait_idle();
+        let mut drawn = 0;
+        for y in 1..12 {
+            for x in 1..12 {
+                let want = lit(x, 31 - y);
+                assert_eq!(ram.bytes(0x0100_0000 + (y * 512 + x * 4) as usize, 1)[0] == 0x77, want, "mode {mode} ({x}, {y})");
+                drawn += u32::from(want);
+                assert_eq!(ram.bytes(0x0110_0000 + (y * 512 + x * 4 + 1) as usize, 3), [0x12, 0x34, 0x56], "depth kept");
+            }
+        }
+        assert!(drawn > 10);
+    });
+}
+
 /// Draw states no stage implements are counted, whatever draws them.
 #[test]
 fn an_unimplemented_draw_state_is_counted() {
