@@ -375,7 +375,7 @@ impl CrimeRe {
         let (dm, dmode) = (g(DRAWMODE), g(BUFMODE_DST));
         let kind = (g(PRIMITIVE) >> 24) & 3;
         let gl = dm & draw::GL != 0;
-        if !gl && kind != 2 {
+        if !gl {
             if dm & (draw::DEPTH_TEST | draw::STENCIL_TEST) != 0 {
                 self.note(format_args!("depth or stencil test on a 2D command"));
             }
@@ -385,11 +385,14 @@ impl CrimeRe {
         }
         if dm & draw::FOG != 0 {
             let bd = 1u32 << ((dmode >> 8) & 3).min(2);
-            if !gl && kind != 2 {
+            if !gl {
                 self.note(format_args!("fog on a 2D command"));
             } else if (dmode >> 4) & 0xf == 0 && Self::narrow(dmode, bd) == Narrow::Word {
                 self.note(format_args!("fog on a colour index buffer"));
             }
+        }
+        if !gl && kind == 2 && dm & (draw::LINE_STIPPLE | draw::POLY_STIPPLE) != 0 {
+            self.note(format_args!("stipple on a 2D triangle (drawn solid)"));
         }
         if dm & (1 << 13) != 0 {
             self.note(format_args!("draw mode coverage bit 13"));
@@ -817,10 +820,12 @@ impl CrimeRe {
                 }
             }
             // Triangles: `CrimeRe::triangle` (re/tri.rs).
-            2 => {
+            2 if dm & draw::GL != 0 => {
                 let (f, edges) = self.triangle(r, dst, ox, oy)?;
                 Some((Kernel::Tri(f), Walk::Tri(edges), clip))
             }
+            // An X triangle is filled like a rectangle.
+            2 => Some((Kernel::Paint(paint), Walk::Tri(Self::x_triangle(r, ox, oy)?), clip)),
             _ => {
                 self.note(format_args!("primitive type 3?"));
                 None
