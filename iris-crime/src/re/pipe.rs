@@ -958,7 +958,9 @@ impl CrimeRe {
                 let c = |k: usize| if t.has_rgb() { texel(k) } else { f[k] as u32 };
                 [c(0), c(1), c(2), if rgba_map { texel(3) } else { f[3] as u32 }]
             }
-            // DECAL: the map over the fragment by the map's alpha.
+            // DECAL: the map over the fragment by its alpha. A map with no
+            // colour leaves the fragment's (crime refused-states.md, R10).
+            1 if !t.has_rgb() => f.map(|v| v as u32),
             1 => {
                 // ta in 1/(255 * 256).
                 let ta = if rgba_map { tx[3] } else { 255 * 256 };

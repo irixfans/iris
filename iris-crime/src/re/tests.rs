@@ -2328,6 +2328,47 @@ fn the_level_of_detail_follows_the_real_o2() {
     assert!(lod(0.5) <= 0);
 }
 
+/// Run `f` on the interpreter, then on compiled kernels.
+fn on_both_engines(mut f: impl FnMut(u32)) {
+    let was = super::jit::mode();
+    for mode in [super::jit::MODE_OFF, super::jit::MODE_SYNC] {
+        super::jit::set_mode(mode);
+        f(mode);
+    }
+    super::jit::set_mode(was);
+}
+
+/// Decal from an ALPHA map keeps the fragment's colour (a software
+/// expectation); the other one- and two-channel kinds take the RGBA rule.
+#[test]
+fn decal_from_an_alpha_map_keeps_the_fragment_colour() {
+    // (kind, texel high and low byte, expected pixel).
+    let cases: [(u32, [u8; 2], u32); 6] = [
+        (5, [0x77, 51], 0x5028_1440),
+        (6, [51, 0x99], 0x4a2a_1a40),
+        (7, [51, 0x99], 0x3333_3340),
+        (8, [255, 51], 0x7353_4340),
+        (8, [255, 0], 0x5028_1440),
+        (8, [255, 255], 0xffff_ff40),
+    ];
+    on_both_engines(|mode| {
+        for (kind, texel, want) in cases {
+            let ram = Arc::new(O2Memory::single(32 << 20));
+            let re = TestRe::new(ram.clone());
+            let base = gl_target(&re);
+            levelled_map(&re, &ram);
+            ram.write(0x60 << 16, &texel.repeat(1 << 16));
+            // 16-bit texels of `kind`, DECAL.
+            re.write32(base + TEX_MODE, (0x0129_1917 & !(0x3f << 18 | 3)) | kind << 20 | 1 << 18 | 1);
+            re.write32(base + DRAWMODE, 0x0040_8078);
+            gl_rect(&re, (0, 1), (3, 1), 0x5028_1440);
+            re.wait_idle();
+            let got = u32::from_be_bytes(ram.bytes(0x0100_0000 + 512 + 4, 4).try_into().unwrap());
+            assert_eq!(got, want, "kind {kind} texel {texel:?} mode {mode}: {got:#010x}");
+        }
+    });
+}
+
 /// Draw states no stage implements are counted, whatever draws them.
 #[test]
 fn an_unimplemented_draw_state_is_counted() {

@@ -433,6 +433,7 @@ impl E<'_> {
                 let a = if rgba_map { rd(self, tx[3], 256) } else { f[3] };
                 [c(self, 0), c(self, 1), c(self, 2), a]
             }
+            1 if !has_rgb => f,
             1 => {
                 let ta = if rgba_map { tx[3] } else { self.c(D) };
                 let cd = self.c(D);

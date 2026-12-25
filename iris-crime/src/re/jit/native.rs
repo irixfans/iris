@@ -600,6 +600,7 @@ fn tex_env(k: TexKey, envc: [i64; 4], tx: [i64; 4], f: [i64; 4]) -> [i64; 4] {
             let a = if rgba_map { rd(tx[3], 256, tr) } else { f[3] };
             if has_rgb { [rd(tx[0], 256, tr), rd(tx[1], 256, tr), rd(tx[2], 256, tr), a] } else { [f[0], f[1], f[2], a] }
         }
+        1 if !has_rgb => f,
         1 => {
             let ta = if rgba_map { tx[3] } else { D };
             let inv = sub(D, ta);
