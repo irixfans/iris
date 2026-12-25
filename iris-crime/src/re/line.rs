@@ -450,7 +450,8 @@ impl CrimeRe {
                 slope(SHADE_GRAD + 16, SHADE_GRAD + 24),
                 slope(SHADE_GRAD + 20, SHADE_GRAD + 28),
             ],
-            flat: [fgw >> 24, (fgw >> 16) & 0xff, (fgw >> 8) & 0xff, fgw & 0xff],
+            // A colour index is FG's low bits, which `pack` takes from red.
+            flat: [if fmt == 0 { fgw & Self::ci_form(g(BUFMODE_DST)).1 } else { fgw >> 24 }, (fgw >> 16) & 0xff, (fgw >> 8) & 0xff, fgw & 0xff],
             fmt,
             nar,
             half_off: if let Narrow::Half(o) = nar { o } else { 0 },

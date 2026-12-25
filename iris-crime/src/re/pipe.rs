@@ -1033,6 +1033,12 @@ impl CrimeRe {
         }
     }
 
+    /// A colour index's (shift, mask) on the alpha stepper: 8.12 for CI8
+    /// (pixel depth, BufMode 3:2, 8 bits), else 12.8 for CI12.
+    pub(super) fn ci_form(mode: u32) -> (u32, u32) {
+        if (mode >> 2) & 3 == 0 { (12, 0xff) } else { (8, 0xfff) }
+    }
+
     /// `narrow` for BufMode's own word size (bits 9:8).
     pub(super) fn narrow_of(mode: u32) -> Narrow {
         Self::narrow(mode, 1 << ((mode >> 8) & 3).min(2))

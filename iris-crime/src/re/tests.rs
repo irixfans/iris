@@ -2417,6 +2417,43 @@ fn decal_from_an_alpha_map_keeps_the_fragment_colour() {
     });
 }
 
+/// A colour-index target in tile 0x100: its BufMode and bytes a pixel,
+/// and the index mask. CI8 and CI12.
+const CI: [(u32, usize, u32); 2] = [(0x000, 1, 0xff), (0x104, 2, 0xfff)];
+
+/// The index at (x, y) of a `CI` target.
+fn ci_at(ram: &O2Memory, bytes: usize, x: usize, y: usize) -> u32 {
+    ram.bytes(0x0100_0000 + y * 512 + x * bytes, bytes).iter().fold(0, |v, &b| v << 8 | b as u32)
+}
+
+/// A flat colour index is FG's low bits, on a line as on a triangle: read
+/// as RGBA it was FG >> 24, index 0.
+#[test]
+fn a_flat_colour_index_is_fg_s_low_bits() {
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    on_both_engines(|mode| {
+        for (bufmode, bytes, mask) in CI {
+            let ram = Arc::new(O2Memory::single(32 << 20));
+            let re = TestRe::new(ram.clone());
+            let base = 0x1500_0000;
+            re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+            re.write32(base + BUFMODE_DST, bufmode);
+            re.write32(base + DRAWMODE, 0x0040_0078);
+            re.write32(base + FG, 0x0000_fa42);
+            re.write32(base + PRIMITIVE, 0x0100_0000);
+            re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(1) as u64);
+            re.write64(base + (TRI_V0 + 8) + 0x800, (gl(4) as u64) << 32 | gl(1) as u64);
+            re.write32(base + PRIMITIVE, 0x0200_0000);
+            let v = |x: u32, y: u32| (gl(x) as u64) << 32 | gl(y) as u64;
+            re.write64(base + TRI_V0, v(0, 4));
+            re.write64(base + TRI_V0 + 8, v(4, 4));
+            re.write64(base + (TRI_V0 + 16) + 0x800, v(0, 8));
+            re.wait_idle();
+            assert_eq!((ci_at(&ram, bytes, 2, 1), ci_at(&ram, bytes, 1, 5)), (0xfa42 & mask, 0xfa42 & mask), "mode {mode} {bufmode:#x}");
+        }
+    });
+}
+
 /// Draw states no stage implements are counted, whatever draws them.
 #[test]
 fn an_unimplemented_draw_state_is_counted() {
