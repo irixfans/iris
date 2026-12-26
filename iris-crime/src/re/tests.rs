@@ -1157,6 +1157,56 @@ fn gl_rect(re: &TestRe, (x0, y0): (u32, u32), (x1, y1): (u32, u32), fg: u32) {
     re.write64(base + (TRI_V0 + 8) + 0x800, (gl(x1) as u64) << 32 | gl(y1) as u64);
 }
 
+/// A 16-bit index in a 32-bit word (BufMode 0x206/0x207, a double-buffered
+/// window) takes only its own half: a rectangle and a flat triangle.
+#[test]
+fn a_gl_index_draw_leaves_the_other_buffer_s_half_alone() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write32(base + DRAWMODE, 0x0040_0078);
+    // Row 1 of the first tile.
+    let row = 0x0100_0000 + 512;
+    for (mode, want) in [(0x207, 0x5607_a3a3u32), (0x206, 0xa3a3_5607)] {
+        re.write32(base + BUFMODE_DST, mode);
+        ram.write(row, &[0xa3; 16]);
+        gl_rect(&re, (1, 1), (2, 1), 0x1234_5607);
+        let words = |a: usize| [0, 4, 8, 12].map(|i| u32::from_be_bytes(ram.bytes(a + i, 4).try_into().unwrap()));
+        assert_eq!(words(row), [0xa3a3_a3a3, want, want, 0xa3a3_a3a3], "rectangle, {mode:#x}");
+
+        ram.write(row, &[0xa3; 16]);
+        re.write32(base + PRIMITIVE, 0x0200_0000);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(0) as u64);
+        re.write64(base + TRI_V0 + 8, (gl(16) as u64) << 32 | gl(0) as u64);
+        re.write64(base + TRI_V0 + 16, (gl(0) as u64) << 32 | gl(8) as u64);
+        re.write32(base + (FG | 0x800), 0x1234_5607);
+        assert_eq!(words(row), [want; 4], "triangle, {mode:#x}");
+    }
+}
+
+/// A copy takes its index from the source buffer's half and writes only the
+/// destination's.
+#[test]
+fn an_index_copy_moves_one_half_to_the_other() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, draw::PIXEL_XFER | 0xf << 3);
+    let row = |y: usize| 0x0100_0000 + y * 512;
+    for (src, dst, want) in [(0x207, 0x206, 0xa3a3_1111u32), (0x206, 0x207, 0x2222_a3a3)] {
+        ram.write(row(0), &0x1111_2222u32.to_be_bytes());
+        ram.write(row(1), &[0xa3; 4]);
+        re.write32(base + BUFMODE_SRC, src);
+        re.write32(base + BUFMODE_DST, dst);
+        re.write32(base + XFER_SRC, 0);
+        re.write32(base + VERTEX_0, 1);
+        re.write32(base + VERTEX_1, 1);
+        re.write32(base + (PRIMITIVE | 0x800), 0x0300_0000);
+        assert_eq!(u32::from_be_bytes(ram.bytes(row(1), 4).try_into().unwrap()), want, "{src:#x} to {dst:#x}");
+    }
+}
+
 /// Red of the first eight pixels of row `y` of `gl_target`.
 fn reds8(ram: &O2Memory, y: usize) -> Vec<u8> {
     (0..8).map(|x| ram.bytes(0x0100_0000 + y * 512 + x * 4, 1)[0]).collect()

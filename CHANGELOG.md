@@ -242,6 +242,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2: the X server's flat triangles are drawn.
 - O2: a GL triangle gives a sample exactly on an edge to a left or top edge.
 - O2: colour-index lines and triangles draw their own index, and a stippled rectangle clipped on the left keeps its pattern in place.
+- O2: drawing into one buffer of a double-buffered 12-bit colour-index window leaves the other alone.
 
 ### Machines
 

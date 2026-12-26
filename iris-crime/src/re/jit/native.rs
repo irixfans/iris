@@ -279,8 +279,8 @@ fn abit(a: i64) -> i64 {
 fn pack(out: OutKey, [r, g, b, a]: [i64; 4]) -> i64 {
     match out.nar {
         Nar::Byte332(_) => pack332(r, g, b),
-        Nar::Half(_) => pack1555(abit(a), ushr(r, 3), ushr(g, 3), ushr(b, 3)),
-        Nar::Word => pack_word(out, [r, g, b, a]),
+        Nar::Half(_) if out.ptype != 0 => pack1555(abit(a), ushr(r, 3), ushr(g, 3), ushr(b, 3)),
+        Nar::Word | Nar::Half(_) => pack_word(out, [r, g, b, a]),
     }
 }
 
@@ -977,7 +977,7 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
                 };
                 if k.dither { pack_at(k.out, x, y, cl, fr) } else { pack332(cl[0], cl[1], cl[2]) }
             }
-            Nar::Half(_) => {
+            Nar::Half(_) if k.out.ptype != 0 => {
                 let dw = unsafe { m.load_px(pa, 2) };
                 let cl = match k.blend {
                     Some(f) => blend(f, bconst(), cl, unpack(k.out, dw)),
@@ -991,7 +991,7 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
                 };
                 (dw & 0x8000) | pack1555(0, five[0], five[1], five[2])
             }
-            Nar::Word => {
+            Nar::Word | Nar::Half(_) => {
                 let rgb = match k.blend {
                     Some(f) => {
                         let mut dc = unpack(k.out, unsafe { m.load_px(pa, 4) });

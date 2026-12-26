@@ -200,7 +200,7 @@ impl TriFrag {
     fn pack(&self, [cr, cg, cb, ca]: [u32; 4]) -> u32 {
         if self.b332 {
             CrimeRe::pack332([cr, cg, cb, ca], None, [0; 3])
-        } else if self.half {
+        } else if self.half && (self.dmode >> 4) & 0xf != 0 {
             let c5 = |c: u32| c >> 3;
             (u32::from(ca >= 0x80) << 15) | (c5(cr) << 10) | (c5(cg) << 5) | c5(cb)
         } else {
@@ -604,7 +604,7 @@ impl CrimeRe {
         // Dithering into the 5-bit channels of a double-pix window
         // (Quake 2's): without it a lightmapped wall falls into a few
         // flat steps of 8 levels each.
-        let dither = Self::dithers(dm) && nar != Narrow::Word;
+        let dither = Self::dithers(dm) && nar != Narrow::Word && (dmode >> 4) & 0xf != 0;
         // Texture (draw mode bit 15): s/q and t/q from the same start
         // point as the colours, modulating them (perfly's texture
         // function; the others are not modelled yet).
@@ -626,7 +626,7 @@ impl CrimeRe {
         // start alone (spec 7.3.7.1).
         // Alpha test and blending need the colour as RGBA; neither
         // applies to colour index (pixel type 0).
-        let rgb_dst = (dmode >> 4) & 0xf != 0 || half || b332;
+        let rgb_dst = (dmode >> 4) & 0xf != 0;
         // No software fogs a colour index, so points and rectangles do not.
         let fog = dm & draw::FOG != 0 && (triangle || rgb_dst);
         let fog_slope = |off: u32| if triangle { g(off) as i32 as i64 } else { 0 };
@@ -683,7 +683,7 @@ impl CrimeRe {
         // which drew gr_osview's index-2 bars as index 0.
         let (ci_shift, ci_mask) = Self::ci_form(dmode);
         f.flat = match ((dmode >> 4) & 0xf, smooth) {
-            (0, false) => fgc & ci_mask,
+            (0, false) => fgc & if half { 0xffff } else { ci_mask },
             (0, true) => (f.shade[3].v0 >> ci_shift) as u32 & ci_mask,
             _ => f.pack(f.cref),
         };
