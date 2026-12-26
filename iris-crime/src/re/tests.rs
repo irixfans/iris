@@ -909,6 +909,30 @@ fn an_unblended_antialiased_line_writes_every_covered_pixel() {
     assert_eq!((px(4), px(5), px(3)), (255, 255, 0));
 }
 
+/// An end halfway between two pixel centres leaves the outer pixel alone,
+/// whichever way the line runs.
+#[test]
+fn an_antialiased_line_end_on_a_half_takes_the_inner_pixel() {
+    for (from, to) in [(96, 416), (416, 96)] {
+        let ram = Arc::new(O2Memory::single(32 << 20));
+        let re = TestRe::new(ram.clone());
+        let base = 0x1500_0000;
+        re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+        re.write32(base + BUFMODE_DST, 0x220);
+        re.write64(base + SCISSOR, 0x1000_1000);
+        re.write32(base + DRAWMODE, 0x0040_1270);
+        re.write32(base + LOGIC_OP, 10);
+        re.write32(base + PRIMITIVE, 0x0104_0000);
+        re.write32(base + AA_COV, 0x4040);
+        re.write32(base + AA_LINE, 0);
+        let gl = |c: u32| 0x4800_0000 | c;
+        re.write64(base + TRI_V0, (gl(from) as u64) << 32 | gl(4 * 64) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(to) as u64) << 32 | gl(4 * 64) as u64);
+        let row: Vec<u8> = (1..8).map(|x| ram.bytes(0x0100_0000 + 512 * 4 + 4 * x, 1)[0]).collect();
+        assert_eq!(row, [0, 255, 255, 255, 255, 255, 0], "{from} to {to}");
+    }
+}
+
 /// IRIX reads IntfBuf.ctl for the chip revision it reports: bit 0 set, as
 /// on the real O2 (`IB_CONTROL` in `read_reg`).
 #[test]
