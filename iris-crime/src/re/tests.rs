@@ -2432,3 +2432,16 @@ fn depth_words_step_in_38_bits() {
     gl_rect(&re, (0, 0), (7, 3), 0x1100_00ff);
     assert_eq!((word(0), word(1)), (5, 0));
 }
+
+/// Factor 200 is 201/256: grey 128 over black fog reads 101, not 100.
+#[test]
+fn the_fog_factor_gains_one_above_128() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, 0x0040_4078);
+    re.write32(base + FOG_COLOR, 0);
+    re.write32(base + FOG_FS, 200 << 12);
+    gl_rect(&re, (0, 0), (7, 3), 0x8080_80ff);
+    assert_eq!(reds8(&ram, 1)[0], 101);
+}

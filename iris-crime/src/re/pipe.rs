@@ -828,17 +828,13 @@ impl CrimeRe {
         }
     }
 
-    /// The fog stage (spec 7.3.7.9): `f` is the stepper's value, 9.12 in
-    /// register units (the driver loads factor x 255 x 4096). Its fraction
-    /// is dropped and the integer part f8 clamped to 0..255; each of R, G, B
-    /// becomes Fc + f8 (C - Fc) / 255, truncated, with Fc the fog colour's
-    /// byte (`Fog.color`, R high). Alpha is kept. The real O2's fogged white
-    /// ramp reads back f8 itself in every column, which a shift by 8 misses
-    /// in half of them.
+    /// The fog stage (spec 7.3.7.9): f8 is `f >> 12` clamped to 0..255, f9 adds one
+    /// above 128; R, G, B become Fc + ((f9 (C - Fc) + 128) >> 8). Alpha is kept.
     pub(super) fn fog_rgb(colour: u32, f: i64, c: [u32; 4]) -> [u32; 4] {
         let f8 = (f >> 12).clamp(0, 255);
+        let f9 = f8 + i64::from(f8 > 128);
         let fc = [colour >> 24, (colour >> 16) & 0xff, (colour >> 8) & 0xff];
-        let mix = |k: usize| (fc[k] as i64 + f8 * (c[k] as i64 - fc[k] as i64) / 255).clamp(0, 255) as u32;
+        let mix = |k: usize| (fc[k] as i64 + ((f9 * (c[k] as i64 - fc[k] as i64) + 128) >> 8)) as u32;
         [mix(0), mix(1), mix(2), c[3]]
     }
 
