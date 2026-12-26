@@ -1798,6 +1798,167 @@ mod tests {
         app.shutdown();
     }
 
+    /// A running machine with no disks, as the failed suspend tests need it.
+    fn running_indy(root: &TempRoot) -> (AppController, PathBuf) {
+        let mut prefs = GuiSettings::load_in(root.0.clone(), &root.0);
+        let mut cfg = MachineConfig::default();
+        cfg.banks = iris::config::banks_from4([8, 8, 0, 0]);
+        crate::model::hardware::clear_disks(&mut cfg);
+        // With its graphics board: a headless machine sends no status.
+        cfg.monitor_port = Some(0);
+        prefs.save_machine("indy", &mut cfg).unwrap();
+        let dir = prefs.machine_dir("indy").unwrap();
+        prefs.active_machine = Some("indy".into());
+        prefs.save().unwrap();
+        let mut app = AppController::new(GuiSettings::load_in(root.0.clone(), &root.0), Arc::new(NoWake));
+        app.apply(AppAction::Session(super::super::session::SessionAction::PowerOn));
+        tick_until(&mut app, |a| a.session().is_running());
+        // The PROM runs from the processor's cache at first, and can not be saved then.
+        std::thread::sleep(Duration::from_secs(2));
+        (app, dir)
+    }
+
+    fn tick_until(app: &mut AppController, done: impl Fn(&AppController) -> bool) -> Vec<Effect> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut fx = Vec::new();
+        while !done(app) && Instant::now() < deadline {
+            fx.extend(app.tick());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fx.extend(app.tick());
+        fx
+    }
+
+    fn save_errors(fx: &[Effect]) -> usize {
+        fx.iter().filter(|e| matches!(e, Effect::Toast(t) if t.contains(crate::model::state_disks::SUSPENDED))).count()
+    }
+
+    /// A suspend that cannot write the state leaves the guest running, says why,
+    /// frees what it wrote and still asks at the next start if the app is ended.
+    #[test]
+    fn a_failed_suspend_keeps_the_machine() {
+        use super::super::session::{RunState, SessionAction as S};
+        use crate::model::state_disks::{self, SUSPENDED};
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempRoot::new("suspend-fail");
+        let (mut app, dir) = running_indy(&root);
+        // Resumed, as a phone's machine mostly is: its stored state still says stopped.
+        let state = dir.join("saves").join(SUSPENDED);
+        app.apply(AppAction::Session(S::Suspend(SUSPENDED.into())));
+        tick_until(&mut app, |a| !a.session().is_running() && a.session().is_idle() && !a.session().stopping());
+        assert!(app.can_resume("indy"));
+        app.apply(AppAction::Session(S::PowerOn));
+        tick_until(&mut app, |a| a.session().is_running() && !state.exists());
+        std::thread::sleep(Duration::from_secs(2));
+        app.tick();
+        assert!(app.session().is_running() && !state.exists(), "not resumed");
+        // The save fails after the memory is written.
+        std::fs::create_dir_all(dir.join("saves").join(SUSPENDED).join("chunks.bin")).unwrap();
+
+        app.apply(AppAction::Session(S::Suspend(SUSPENDED.into())));
+        assert!(app.session().suspending());
+        let mut fx = tick_until(&mut app, |a| !a.session().stopping());
+        // Long enough for a status to say whether the processor runs, and
+        // shorter than the two seconds after which a powered-off guest is stopped.
+        let until = Instant::now() + Duration::from_millis(1500);
+        fx.extend(tick_until(&mut app, |_| Instant::now() >= until));
+        assert!(app.session().is_running(), "the session was lost: {fx:?}");
+        assert!(!app.session().suspending() && save_errors(&fx) == 1, "{fx:?}");
+        // A debug build never starts the processor.
+        if !cfg!(debug_assertions) {
+            assert!(app.session().emu.status.mips > 0.0, "the guest executes nothing");
+            assert_ne!(app.session().run_state(), RunState::PoweredOff, "the guest was left stopped");
+        }
+        assert!(app.is_suspended("indy") && state_disks::cut(&dir), "an ended app would cold boot unasked");
+        assert!(!app.can_resume("indy"), "offered to resume a state that is not there");
+        let left = std::fs::read_dir(dir.join("saves").join(SUSPENDED)).unwrap().count();
+        assert_eq!(left, 1, "only the note");
+        let cas = dir.join("saves").join(".cas");
+        let chunks = std::fs::read_dir(&cas).into_iter().flatten().flatten()
+            .map(|d| std::fs::read_dir(d.path()).map_or(1, |f| f.count()))
+            .sum::<usize>();
+        assert_eq!(chunks, 0, "the unsaved memory is still stored");
+
+        app.apply(AppAction::Session(S::PowerOff));
+        tick_until(&mut app, |a| !a.session().is_running() && !a.session().stopping());
+        assert!(!app.is_suspended("indy"), "a normal stop left the note");
+        app.shutdown();
+    }
+
+    /// Send the machine's monitor each command and return the last reply.
+    fn monitor(commands: &[&str]) -> String {
+        use std::io::{Read, Write};
+        let port = iris::ports::list().into_iter().rev().find(|p| p.what == "monitor").unwrap();
+        let stream = std::net::TcpStream::connect(port.addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let prompt = |mut stream: &std::net::TcpStream| {
+            let (mut got, mut byte) = (Vec::new(), [0]);
+            while !got.ends_with(b"\n> ") && !got.ends_with(b"\r> ") {
+                stream.read_exact(&mut byte).unwrap();
+                got.push(byte[0]);
+            }
+            String::from_utf8_lossy(&got).into_owned()
+        };
+        let mut reply = prompt(&stream);
+        for c in commands {
+            writeln!(&stream, "{c}").unwrap();
+            reply = prompt(&stream);
+        }
+        reply
+    }
+
+    /// A guest that switched itself off has no session to keep: a suspend
+    /// stops the machine even if the state cannot be saved.
+    #[test]
+    fn a_powered_off_guest_is_not_kept() {
+        use super::super::session::SessionAction as S;
+        use crate::model::state_disks::SUSPENDED;
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        iris::env_vars::EXIT_ON_POWEROFF.set(false);
+        let root = TempRoot::new("suspend-off");
+        let (mut app, dir) = running_indy(&root);
+        std::fs::create_dir_all(dir.join("saves").join(SUSPENDED).join("chunks.bin")).unwrap();
+        // The guest's own power-off: the front panel register, processor stopped to write it.
+        let reply = monitor(&["stop", "mw 0xffffffffbfbd9850 0"]);
+        assert!(reply.contains("Wrote"), "{reply}");
+        // Wait until the power-off event halts the machine, without ticking so
+        // the app has not stopped it by itself yet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = monitor(&["machine-status"]);
+            if status.lines().any(|l| l.starts_with("state:") && l.trim_end().ends_with("halted")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "guest power-off did not halt the machine: {status}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        app.apply(AppAction::Session(S::Suspend(SUSPENDED.into())));
+        let fx = tick_until(&mut app, |a| !a.session().stopping());
+        assert!(!app.session().is_running(), "a powered-off machine was kept: {fx:?}");
+        assert_eq!(save_errors(&fx), 1, "{fx:?}");
+        app.shutdown();
+    }
+
+    /// Leaving the screen twice asks twice: the first failure does not end the second.
+    #[test]
+    fn a_second_suspend_is_still_under_way_after_the_first_fails() {
+        use super::super::session::SessionAction as S;
+        use crate::model::state_disks::SUSPENDED;
+        let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = TempRoot::new("suspend-twice");
+        let (mut app, dir) = running_indy(&root);
+        // Where the memory goes is not a directory, so every save fails.
+        std::fs::create_dir_all(dir.join("saves")).unwrap();
+        std::fs::write(dir.join("saves").join(".cas"), b"").unwrap();
+
+        app.apply(AppAction::Session(S::Suspend(SUSPENDED.into())));
+        app.apply(AppAction::Session(S::Suspend(SUSPENDED.into())));
+        let fx = tick_until(&mut app, |a| !a.session().stopping());
+        assert_eq!(save_errors(&fx), 2, "{fx:?}");
+        app.shutdown();
+    }
+
     /// A machine suspended while it ran resumes at the next Power On, from a
     /// state that is then used up; one whose disk was written to meanwhile
     /// is asked about, and so is one whose state can not be loaded.

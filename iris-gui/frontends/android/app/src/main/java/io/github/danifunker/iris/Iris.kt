@@ -86,6 +86,7 @@ object Iris {
     fun list(name: String): List<JSONObject> = (sections[name] as? JSONArray).objects()
 
     val running: Boolean get() = section("main")?.optBoolean("running") == true
+    val suspending: Boolean get() = section("main")?.optBoolean("suspending") == true
 
     /** One of the app's own words (iris-gui/locales). */
     fun word(id: String): String = section("strings")?.optString(id).orEmpty()

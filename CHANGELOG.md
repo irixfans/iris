@@ -111,6 +111,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Front ends
 
+- iPad and Android: a machine whose state cannot be saved when the app leaves the screen keeps running, and the reason is
+  shown. It was stopped and the session lost.
 - A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
   Resume); it used to start cold, with its disks as after a power cut. The guest is kept still from the save to the stop:
   it could run on for a moment and write to a disk the saved state then no longer matched. A resumed state is deleted,

@@ -13,12 +13,16 @@ import android.os.IBinder
 /**
  * Keeps the app alive for as long as it takes to save a running machine's
  * state and stop it, after IRIS left the screen. It does nothing itself: the
- * controllers do the work, and it ends once no machine runs.
+ * controllers do the work, and it ends once the suspend is over.
  */
 class SuspendService : Service() {
+    // 250 ms looks left, two seconds, for "suspending" to show: the service can start before it does.
+    private var grace = 0
+
     private val watch = object : Runnable {
         override fun run() {
-            if (Iris.running) Iris.later(250, this) else stopSelf()
+            if (Iris.suspending) grace = 0
+            if (Iris.running && (Iris.suspending || grace-- > 0)) Iris.later(250, this) else stopSelf()
         }
     }
 
@@ -36,6 +40,8 @@ class SuspendService : Service() {
         } else {
             startForeground(1, note)
         }
+        grace = 8
+        Iris.cancel(watch)
         watch.run()
         return START_NOT_STICKY
     }

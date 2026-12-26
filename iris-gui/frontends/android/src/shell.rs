@@ -521,7 +521,7 @@ impl Shell {
         }
         let Ok(name) = std::fs::read_to_string(self.note()) else { return };
         // Not one whose state could not be saved, or was used or discarded since.
-        if !self.app.is_suspended(name.trim()) {
+        if !self.app.can_resume(name.trim()) {
             let _ = std::fs::remove_file(self.note());
             return;
         }
@@ -999,6 +999,7 @@ impl Shell {
         json!({
             "title": app.selected().map(str::to_string).unwrap_or_else(|| t!("app-name")),
             "running": running,
+            "suspending": app.session().suspending(),
             "fullScreen": running && app.display().fullscreen(),
             "captured": running && app.display().captured(),
             "canCapture": self.mouse,
