@@ -57,6 +57,7 @@ jobs:
     with:
       version: ${{ needs.prepare.outputs.version }}
       ref: ${{ needs.prepare.outputs.sha }}
+      macos_runner: macos-15
 
   publish:
     name: Publish
