@@ -545,14 +545,14 @@ impl<'a> E<'a> {
     pub fn pack(&mut self, [r, g, b, a]: [Value; 4]) -> Value {
         match self.out.nar {
             Nar::Byte332(_) => self.pack332(r, g, b),
-            Nar::Half(_) => {
+            Nar::Half(_) if self.out.ptype != 0 => {
                 let ab = self.abit(a);
                 let r = self.b.ins().ushr_imm_s(r, 3);
                 let g = self.b.ins().ushr_imm_s(g, 3);
                 let b = self.b.ins().ushr_imm_s(b, 3);
                 self.pack1555(ab, r, g, b)
             }
-            Nar::Word => self.pack_word([r, g, b, a]),
+            Nar::Word | Nar::Half(_) => self.pack_word([r, g, b, a]),
         }
     }
 

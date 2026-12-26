@@ -616,7 +616,7 @@ impl E<'_> {
                     };
                     if k.dither { e.pack_at(x, y, c, fr) } else { e.pack332(c[0], c[1], c[2]) }
                 }
-                Nar::Half(_) => {
+                Nar::Half(_) if e.out.ptype != 0 => {
                     let dw = e.load_px(at_, 2);
                     let c = match k.blend {
                         Some(f) => {
@@ -636,7 +636,7 @@ impl E<'_> {
                     let v = e.pack1555(z, five[0], five[1], five[2]);
                     e.b.ins().bor(keep, v)
                 }
-                Nar::Word => {
+                Nar::Word | Nar::Half(_) => {
                     let rgb = match k.blend {
                         Some(f) => {
                             let dw = e.load_px(at_, 4);

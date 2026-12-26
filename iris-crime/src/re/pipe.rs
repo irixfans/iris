@@ -347,6 +347,14 @@ impl CrimeRe {
     pub(super) fn convert(v: u32, from_mode: u32, to_mode: u32, bd: u32) -> u32 {
         let (from, to) = ((from_mode >> 4) & 0xf, (to_mode >> 4) & 0xf);
         let (nf, nt) = (Self::narrow_of(from_mode), Self::narrow_of(to_mode));
+        // An index moves as it is, out of its half of a shared word.
+        if from == 0 && to == 0 {
+            return match nf {
+                Narrow::Half(0) => v >> 16,
+                Narrow::Half(_) => v & 0xffff,
+                _ => v,
+            };
+        }
         if (from == to && nf == nt) || (bd != 4 && nf == Narrow::Word && nt == Narrow::Word) {
             return v;
         }
@@ -384,10 +392,9 @@ impl CrimeRe {
             }
         }
         if dm & draw::FOG != 0 {
-            let bd = 1u32 << ((dmode >> 8) & 3).min(2);
             if !gl {
                 self.note(format_args!("fog on a 2D command"));
-            } else if (dmode >> 4) & 0xf == 0 && Self::narrow(dmode, bd) == Narrow::Word {
+            } else if (dmode >> 4) & 0xf == 0 {
                 self.note(format_args!("fog on a colour index buffer"));
             }
         }
@@ -1031,6 +1038,8 @@ impl CrimeRe {
             (2, 1..=3, 1) => Narrow::Half(0),
             (4, 1, 0) => Narrow::Byte332(3),
             (1, 1, 0) => Narrow::Byte332(0),
+            // A 16-bit colour index: the high half only when double and selected.
+            (4, 0, 1) => Narrow::Half(if mode & 3 == 3 { 0 } else { 2 }),
             _ => Narrow::Word,
         }
     }

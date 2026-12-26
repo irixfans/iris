@@ -180,7 +180,7 @@ impl LineFrag {
             let c = [cr, cg, cb, sa];
             let c = if self.blend { CrimeRe::blend(func, konst, c, CrimeRe::unpack332(CrimeRe::get_px(mem, o, 1))) } else { c };
             CrimeRe::put(r, mem, o, 1, CrimeRe::pack332(c, CrimeRe::dithers(dm).then_some((x, y)), if self.blend && self.smooth { [0; 3] } else { frac }));
-        } else if let Narrow::Half(_) = self.nar {
+        } else if matches!(self.nar, Narrow::Half(_)) && self.fmt != 0 {
             let o = o + self.half_off;
             let d = CrimeRe::get_px(mem, o, 2);
             let e = |v: u32| (v << 3) | (v >> 2);
@@ -201,7 +201,9 @@ impl LineFrag {
             } else {
                 [cr, cg, cb, ca]
             };
-            CrimeRe::put(r, mem, o, self.dst.bd, self.pack(r8, g8, b8, ca));
+            // Only an index gets here with a half to write.
+            let (o, n) = if matches!(self.nar, Narrow::Half(_)) { (o + self.half_off, 2) } else { (o, self.dst.bd) };
+            CrimeRe::put(r, mem, o, n, self.pack(r8, g8, b8, ca));
         }
     }
 }
@@ -226,7 +228,7 @@ impl PaintFrag {
         let nar = CrimeRe::narrow(dmode, dst.bd);
         // Dithered like any other fragment: IRIX's GL falls back to a
         // dithered rectangle when a clear colour is off the dither grid.
-        let dither = nar != Narrow::Word && CrimeRe::dithers(g(DRAWMODE));
+        let dither = nar != Narrow::Word && (dmode >> 4) & 0xf != 0 && CrimeRe::dithers(g(DRAWMODE));
         PaintFrag {
             dst,
             dmode,
@@ -264,6 +266,7 @@ impl PaintFrag {
                 let rgba = [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
                 CrimeRe::put(r, mem, o + off, 1, CrimeRe::pack332(rgba, self.dither.then_some((x, y)), [8; 3]));
             }
+            Narrow::Half(off) if (self.dmode >> 4) & 0xf == 0 => CrimeRe::put(r, mem, o + off, 2, c),
             Narrow::Half(off) => {
                 let ch = |sh: u32| {
                     let v = (c >> sh) & 0xff;
@@ -439,6 +442,8 @@ impl CrimeRe {
         // A1R5G5B5 pixel in one half of each word (the icon catalog's).
         let nar = Self::narrow(g(BUFMODE_DST), dst.bd);
         let half = matches!(nar, Narrow::Half(_));
+        // A 16-bit index takes all of FG's low half, 12 bits or not.
+        let flat_mask = if half { 0xffff } else { Self::ci_form(g(BUFMODE_DST)).1 };
         let r64 = |off: u32| (((g(off) as u64) << 32) | g(off + 4) as u64) as i64;
         let s32r = |off: u32| g(off) as i32 as i64;
         let flags = g(TEX_COORD_SCALE);
@@ -457,22 +462,22 @@ impl CrimeRe {
                 slope(SHADE_GRAD + 20, SHADE_GRAD + 28),
             ],
             // A colour index is FG's low bits, which `pack` takes from red.
-            flat: [if fmt == 0 { fgw & Self::ci_form(g(BUFMODE_DST)).1 } else { fgw >> 24 }, (fgw >> 16) & 0xff, (fgw >> 8) & 0xff, fgw & 0xff],
+            flat: [if fmt == 0 { fgw & flat_mask } else { fgw >> 24 }, (fgw >> 16) & 0xff, (fgw >> 8) & 0xff, fgw & 0xff],
             fmt,
             ci: Self::ci_form(g(BUFMODE_DST)),
             nar,
             half_off: if let Narrow::Half(o) = nar { o } else { 0 },
-            blend: dm & draw::BLEND != 0 && (dst.bd == 4 || nar != Narrow::Word) && (fmt != 0 || half),
+            blend: dm & draw::BLEND != 0 && (dst.bd == 4 || nar != Narrow::Word) && fmt != 0,
             func: g(BLEND_FUNC),
             konst: g(BLEND_CONST),
             // Fog, on RGB only: the start at the first pixel, the slope on
             // the major axis as the library writes it.
-            fog: dm & draw::FOG != 0 && !point && (fmt != 0 || nar != Narrow::Word),
+            fog: dm & draw::FOG != 0 && !point && fmt != 0,
             f0: s32r(FOG_FS),
             df: if steep { s32r(FOG_DFDY) } else { s32r(FOG_DFDX) },
             fog_colour: g(FOG_COLOR),
             // The alpha test needs an RGB destination, as for triangles.
-            atest: dm & draw::ALPHA_TEST != 0 && (fmt != 0 || nar != Narrow::Word),
+            atest: dm & draw::ALPHA_TEST != 0 && fmt != 0,
             afunc: (g(ALPHA_TEST) >> 8) & 7,
             aref: g(ALPHA_TEST) & 0xff,
             // Depth and stencil through TLB C, Z 25.12 from the first pixel
@@ -592,7 +597,7 @@ impl LineFrag {
             out,
             smooth: self.smooth,
             steep: self.steep,
-            dither: CrimeRe::dithers(dm) && self.nar != Narrow::Word,
+            dither: CrimeRe::dithers(dm) && self.nar != Narrow::Word && self.fmt != 0,
             fog: self.fog,
             blend: self.blend.then_some((self.func & 0xfff) as u16),
             atest: self.atest.then_some(self.afunc as u8),
@@ -631,6 +636,7 @@ impl PaintFrag {
         let rgba = |c: u32| [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
         let px = |c: u32| match self.nar {
             Narrow::Byte332(_) => CrimeRe::pack332(rgba(c), None, [8; 3]),
+            Narrow::Half(_) if (self.dmode >> 4) & 0xf == 0 => c & 0xffff,
             Narrow::Half(_) => (((c & 0xff) >= 0x80) as u32) << 15 | ((c >> 24) & 0xff) >> 3 << 10 | ((c >> 16) & 0xff) >> 3 << 5 | ((c >> 8) & 0xff) >> 3,
             Narrow::Word => CrimeRe::lane(CrimeRe::convert(c, 0x20, self.dmode, self.dst.bd), 0, self.dst.bd),
         };
