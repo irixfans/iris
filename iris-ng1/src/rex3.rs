@@ -4286,10 +4286,9 @@ impl Device for Rex3 {
         self.head.stop();
         self.running.store(false, Ordering::SeqCst);
 
-        // Send exit command to ensure processor thread wakes up and terminates.
-        self.gfifo_push(GFIFO_EXIT, 0);
-
+        // Only to a live processor: left queued, it would end the next one at its start.
         if let Some(handle) = self.processor_thread.lock().take() {
+            self.gfifo_push(GFIFO_EXIT, 0);
             let _ = handle.join();
         }
 

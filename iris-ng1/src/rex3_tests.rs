@@ -37,10 +37,7 @@ fn make_rex3() -> TestBoard<Rex3> {
 /// Tests that inspect queue depth or STATUS need the consumer to be absent —
 /// with it running, a queue of one entry drains before the status read lands
 /// and the observation is a race. `TestBoard::drop` still calls `stop()`, which
-/// pushes a shutdown sentinel with the *blocking* `GFifo::push`; a test that
-/// fills the queue must therefore reset it before returning (see
-/// `FifoResetGuard`) or the drop would spin forever on a full queue with no
-/// consumer left to drain it.
+/// queues nothing for a board with no processor.
 fn make_rex3_unstarted() -> TestBoard<Rex3> {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
@@ -57,6 +54,14 @@ fn make_rex3_unstarted() -> TestBoard<Rex3> {
         .expect("spawn")
         .join()
         .expect("make_rex3_unstarted thread panicked")
+}
+
+/// A machine can be stopped twice before it is started again.
+#[test]
+fn stopping_a_stopped_board_leaves_nothing_queued() {
+    let rex = make_rex3_unstarted();
+    rex.stop();
+    assert!(rex.gfifo.is_empty(), "the next processor would read an exit and end");
 }
 
 fn start_rex3_processor_only(rex: &Rex3) {

@@ -165,6 +165,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2 textured drawing is faster in the interpreter (the path taken with the JIT off) and the raster thread no
   longer spins for cores its workers need: texture wrapping, fetching and coordinate division do less per texel.
   O2.
+- Newport: a machine stopped twice and then started again no longer comes up with a frozen screen that also hangs
+  the next stop. Indy and Indigo2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
 - VPro screen clears store whole tile rows at once instead of a pixel at a time (about twice the clear rate on a
