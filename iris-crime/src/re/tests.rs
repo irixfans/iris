@@ -2414,3 +2414,21 @@ fn an_unimplemented_draw_state_is_counted() {
     (0..50).for_each(|_| re.write32(base + (PRIMITIVE | 0x800), line));
     assert_eq!(re.unhandled()[want], once);
 }
+
+/// Bits past 37 of a depth word are dropped and bit 37 is its sign.
+#[test]
+fn depth_words_step_in_38_bits() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let word = |x: usize| u32::from_be_bytes(ram.bytes(0x0110_0000 + 512 + x * 4, 4).try_into().unwrap());
+    // Depth ALWAYS, written.
+    re.write32(base + DRAWMODE, 0x0040_0176);
+    re.write32(base + DEPTH_FUNC, 7 << 25);
+    re.write64(base + DEPTH_Z0, 1 << 38 | 5 << 12);
+    gl_rect(&re, (0, 0), (7, 3), 0x1100_00ff);
+    assert_eq!(word(1), 5);
+    re.write64(base + DEPTH_DZDX, 1 << 37);
+    gl_rect(&re, (0, 0), (7, 3), 0x1100_00ff);
+    assert_eq!((word(0), word(1)), (5, 0));
+}

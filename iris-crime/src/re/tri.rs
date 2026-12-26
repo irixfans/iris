@@ -369,6 +369,12 @@ impl TriFrag {
     }
 }
 
+/// A depth register as the stepper reads it: its low 38 bits, signed. At least
+/// 38 bits is inferred from the library's clear to 1.0; more is unknown.
+pub(super) fn depth_word(w: i64) -> i64 {
+    (w << 26) >> 26
+}
+
 /// A triangle's edges as integer functions of the pixel: e(x, y) =
 /// a x + b y + c, the pixel covered where all three are >= 0 (the top-left
 /// rule folded into c).
@@ -652,7 +658,7 @@ impl CrimeRe {
             bfunc: g(BLEND_FUNC),
             bconst: g(BLEND_CONST),
             zs,
-            zp: Plane { v0: s64r(DEPTH_Z0), dx: s64r(DEPTH_DZDX), dy: s64r(DEPTH_DZDY) },
+            zp: Plane { v0: depth_word(s64r(DEPTH_Z0)), dx: depth_word(s64r(DEPTH_DZDX)), dy: depth_word(s64r(DEPTH_DZDY)) },
             needs_rgba: atest || blend || dither || fog,
             jit: None,
         };

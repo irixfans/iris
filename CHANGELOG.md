@@ -235,6 +235,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2: `glDrawPixels` and `glCopyPixels` take fog, texturing, the alpha, depth and stencil tests, blending,
   dithering and polygon stipple.
 - O2: `re notes` lists draw states the renderer does not implement.
+- O2: depth values are read in 38 bits; a word with higher bits set no longer clamps to the far plane or to zero.
 
 ### Machines
 

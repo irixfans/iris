@@ -464,8 +464,8 @@ impl CrimeRe {
             // with the slope along the major axis (the driver zeroes the
             // other).
             zs: ZsTest::new(r),
-            z0: r64(DEPTH_Z0),
-            dz: if steep { r64(DEPTH_DZDY) } else { r64(DEPTH_DZDX) },
+            z0: depth_word(r64(DEPTH_Z0)),
+            dz: depth_word(if steep { r64(DEPTH_DZDY) } else { r64(DEPTH_DZDX) }),
             aa,
             ends: g(AA_COV),
             tex: if dm & draw::TEXTURE != 0 { Texture::from_regs(r) } else { None },
