@@ -512,6 +512,32 @@ mod tests {
         assert_eq!(window_rates(&prev, &cur, 0.5), (202.0, 20.0));
     }
 
+    /// The VNC server's drop can wait on a hung display. By then the machine must have stopped,
+    /// and it must not be freed until the server has let go.
+    #[test]
+    fn a_timed_stop_drops_the_vnc_server_between_stopping_and_freeing_the_machine() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        struct Server(Sender<&'static str>, Receiver<()>);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let timed = std::thread::current().name() == Some("iris-gui-stop");
+                self.0.send(if timed { "server" } else { "server, untimed" }).unwrap();
+                let _ = self.1.recv();
+            }
+        }
+        let (tx, order) = channel();
+        let (let_go, hung) = channel();
+        let (server, freed) = (Server(tx.clone(), hung), tx.clone());
+        let stopping = std::thread::spawn(move || {
+            timed_stop(move || tx.send("stopped").unwrap(), server, move |()| freed.send("freed").unwrap(), &Arc::default())
+        });
+        assert_eq!(order.recv(), Ok("stopped"));
+        assert_eq!(order.recv(), Ok("server"));
+        let_go.send(()).unwrap();
+        assert_eq!(order.recv(), Ok("freed"));
+        stopping.join().unwrap().unwrap();
+    }
+
     /// A CPU reset in the window set its counter back to 0: count what ran
     /// since rather than a wrapped difference.
     #[test]
@@ -855,12 +881,9 @@ fn worker_loop(
                     *ps2_slot.lock() = None;
                     *host_slot.lock() = None;
                     meter = None;
-                    // Drop the VNC server with the machine it serves: it holds
-                    // the display and the port, and a restart rebinds both.
-                    drop(vnc_server.take());
                     // Always report the machine as stopped so the user regains
                     // control, even if the stop failed or had to be abandoned.
-                    if let Err(msg) = stop_machine_timed(m, &abandoned_machine) {
+                    if let Err(msg) = stop_machine_timed(m, vnc_server.take(), &abandoned_machine) {
                         let _ = evt_tx.send(Evt::Error(msg));
                     }
                     let _ = evt_tx.send(Evt::Stopped);
@@ -879,11 +902,9 @@ fn worker_loop(
                     *ps2_slot.lock() = None;
                     *host_slot.lock() = None;
                     meter = None;
-                    // Its grab loop reads the display, so it goes first.
-                    drop(vnc_server.take());
                     // Bounded as a Stop is: a stuck guest is abandoned (and its
                     // diffs left for next time) rather than hanging Quit.
-                    let m = match stop_machine_timed_keep(m, &abandoned_machine) {
+                    let m = match stop_machine_timed_keep(m, vnc_server.take(), &abandoned_machine) {
                         Ok(m) => m,
                         Err(msg) => {
                             let _ = evt_tx.send(Evt::Error(msg));
@@ -1046,8 +1067,7 @@ fn worker_loop(
                         *ps2_slot.lock() = None;
                         *host_slot.lock() = None;
                         meter = None;
-                        drop(vnc_server.take());
-                        match stop_machine_timed(m, &abandoned_machine) {
+                        match stop_machine_timed(m, vnc_server.take(), &abandoned_machine) {
                             Err(msg) => {
                                 let _ = evt_tx.send(Evt::Error(msg));
                             }
@@ -1097,8 +1117,7 @@ fn worker_loop(
                     *ps2_slot.lock() = None;
                     *host_slot.lock() = None;
                     meter = None;
-                    drop(vnc_server.take());
-                    if let Err(msg) = stop_machine_timed(m, &abandoned_machine) {
+                    if let Err(msg) = stop_machine_timed(m, vnc_server.take(), &abandoned_machine) {
                         let _ = evt_tx.send(Evt::Error(msg));
                     }
                 }
@@ -1221,14 +1240,11 @@ fn worker_loop(
             Ok(Cmd::Quit) | Err(_) => {
                 *ps2_slot.lock() = None;
                 *host_slot.lock() = None;
-                // Drop the VNC server first: its grab loop reads the display,
-                // and it must not outlive the machine it serves.
-                drop(vnc_server.take());
                 if let Some(m) = machine.take() {
                     // Bounded so a wedged guest can't hang app exit (Drop joins
                     // this thread). If the stop is abandoned, the process is
                     // exiting anyway and the OS reclaims everything.
-                    let _ = stop_machine_timed(m, &abandoned_machine);
+                    let _ = stop_machine_timed(m, vnc_server.take(), &abandoned_machine);
                 }
                 return;
             }
@@ -1317,28 +1333,30 @@ fn no_cdrom() -> String {
     "no CD-ROM controller".to_string()
 }
 
-/// Stop a machine, but never block longer than `STOP_TIMEOUT`. `Machine::stop()`
+/// Run `stop`, but never block longer than `STOP_TIMEOUT`. `Machine::stop()`
 /// starts with `cpu.stop()`, which waits for the CPU thread to acknowledge the
 /// halt; a wedged guest can make that never return. We run it on a detached
 /// helper thread and give up after the timeout — the helper thread and that
 /// `Machine` then leak, but the caller (and the whole GUI) stays responsive.
-/// Stop `m` as `stop_machine_timed` does (5 s, a panic caught), but hand it
-/// back stopped, for the work that follows a stop (folding CHD diffs).
-fn stop_machine_timed_keep(m: Box<dyn Workstation>, abandoned: &Arc<AtomicBool>) -> Result<Box<dyn Workstation>, String> {
+/// `vnc`, the machine's VNC server, is dropped after `stop`, as a hung display
+/// can block that drop, and before `finish`, which may free the machine.
+fn timed_stop<M, T: Send + 'static>(
+    stop: impl FnOnce() -> M + Send + 'static, vnc: impl Send + 'static, finish: impl FnOnce(M) -> T + Send + 'static,
+    abandoned: &Arc<AtomicBool>,
+) -> Result<T, String> {
     const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<Box<dyn Workstation>, String>>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<T, String>>();
     let late = Abandon::new(abandoned);
     let late_t = late.clone();
     if std::thread::Builder::new()
         .name("iris-gui-stop".into())
         .spawn(move || {
-            let mut m = m;
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                m.stop();
-                iris::devlog::DEVLOG.sync();
-                m
+                let stopped = stop();
+                drop(vnc);
+                finish(stopped)
             }));
-            // A stop given up on frees the library once it does finish (the
+            // A stop given up on frees the library once it does finish (a
             // machine it hands back is dropped with the send).
             late_t.finished();
             let _ = done_tx.send(r.map_err(|p| panic_msg(&p)));
@@ -1348,13 +1366,23 @@ fn stop_machine_timed_keep(m: Box<dyn Workstation>, abandoned: &Arc<AtomicBool>)
         return Err(t!("emu-stop-spawn-failed"));
     }
     match done_rx.recv_timeout(STOP_TIMEOUT) {
-        Ok(Ok(m)) => Ok(m),
+        Ok(Ok(stopped)) => Ok(stopped),
         Ok(Err(msg)) => Err(t!("emu-stop-failed", error = msg)),
         Err(_) => {
             late.given_up();
             Err(t!("emu-stop-timeout"))
         }
     }
+}
+
+/// Stop `m` within `timed_stop`'s limit, but hand it back stopped, for the
+/// work that follows a stop (folding CHD diffs).
+fn stop_machine_timed_keep(mut m: Box<dyn Workstation>, vnc: Option<iris::vnc::VncServer>, abandoned: &Arc<AtomicBool>) -> Result<Box<dyn Workstation>, String> {
+    timed_stop(move || {
+        m.stop();
+        iris::devlog::DEVLOG.sync();
+        m
+    }, vnc, |m| m, abandoned)
 }
 
 /// A timed stop's share of the worker's "machine abandoned" flag: set when
@@ -1386,35 +1414,12 @@ impl Abandon {
     }
 }
 
-fn stop_machine_timed(m: Box<dyn Workstation>, abandoned: &Arc<AtomicBool>) -> Result<(), String> {
-    const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    let late = Abandon::new(abandoned);
-    let late_t = late.clone();
-    if std::thread::Builder::new()
-        .name("iris-gui-stop".into())
-        .spawn(move || {
-            let mut m = m;
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                m.stop();
-                iris::devlog::DEVLOG.sync();
-                drop(m); // Complete teardown before allowing a directory change.
-            }));
-            late_t.finished();
-            let _ = done_tx.send(r.map_err(|p| panic_msg(&p)));
-        })
-        .is_err()
-    {
-        return Err(t!("emu-stop-spawn-failed"));
-    }
-    match done_rx.recv_timeout(STOP_TIMEOUT) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(msg)) => Err(t!("emu-stop-failed", error = msg)),
-        Err(_) => {
-            late.given_up();
-            Err(t!("emu-stop-timeout"))
-        }
-    }
+fn stop_machine_timed(mut m: Box<dyn Workstation>, vnc: Option<iris::vnc::VncServer>, abandoned: &Arc<AtomicBool>) -> Result<(), String> {
+    timed_stop(move || {
+        m.stop();
+        iris::devlog::DEVLOG.sync();
+        m
+    }, vnc, drop, abandoned) // Complete teardown before allowing a directory change.
 }
 
 /// The picture beside a stopped machine (its summary's preview) and inside

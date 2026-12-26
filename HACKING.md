@@ -796,7 +796,8 @@ Rules for a board:
   thread).
 - Dropping the machine's `Refresh` ends the thread and waits for it, so the
   frame it keeps on the GPU does not outlive the machine. Whoever drops a
-  board must not hold a lock its callbacks take.
+  board must not hold a lock its callbacks take. Dropping the `VncServer`
+  waits for its threads that hold the display, for the same reason.
 
 The frame the screen holds is what the window shows. When a board leaves the
 frame standing (`Composed::Unchanged`), the refresh thread marks the screen's
