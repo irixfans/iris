@@ -3046,6 +3046,7 @@ version = "0.1.0"
 name = "iris-gr2"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
@@ -3059,6 +3060,7 @@ dependencies = [
  "postcard",
  "serde",
  "toml",
+ "wgpu",
 ]
 
 [[package]]
