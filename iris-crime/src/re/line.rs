@@ -372,11 +372,10 @@ impl CrimeRe {
                             continue;
                         }
                         let t = AA_COVERAGE[bucket][q.unsigned_abs().min(15) as usize];
-                        // Unblended, a fragment at least half covered is
-                        // drawn whole, whatever its colour's alpha (IRIS
-                        // GL's RGB colours carry alpha 0: amesh's lines).
+                        // Coverage scales only alpha: blended or not, every
+                        // covered fragment is written (amesh's lines).
                         let tc = t * endc;
-                        if tc > 0 && (blend || 2 * tc >= 255 * 64) {
+                        if tc > 0 {
                             put(m, p, t as u8);
                         }
                     }
