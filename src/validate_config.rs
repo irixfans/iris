@@ -145,7 +145,7 @@ pub fn problems(cfg: &MachineConfig) -> Vec<Problem> {
                     }
                 }
                 End::Log(path) => missing_parent(&what, &key, &path, &mut problems),
-                End::Tcp(_) => {}
+                End::Tcp(_) | End::Supplied(_) => {}
             }
         }
     }

@@ -59,6 +59,7 @@ fn build_machine(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
     let mut cfg = cfg.resolved()?;
     cfg.machine_id = NEXT_MACHINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cfg.validate_gpu_raster_gate()?;
+    cfg.serial_ends.check(&crate::dev::serial_dev::consoles(cfg.machine.profile))?;
     crate::devlog::set_slots(&cfg);
     crate::machine::set_emulator_profile(cfg.machine.profile);
     if let Some(line) = host_id_line(&cfg) {

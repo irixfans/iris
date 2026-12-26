@@ -221,11 +221,12 @@ pub fn console_port(cfg: &MachineConfig) -> Option<u16> {
 /// The host end of serial port `n` of machine `tag`, `board` being the chip's name for it: the entry placed there, or
 /// the default listener. The console also takes `ci`, `log` (`serial_log`, opened here if the caller has none) and `keys`.
 pub fn connect(cfg: &MachineConfig, tag: &str, board: &str, n: u8, ci: Option<&Arc<CiSerialBackend>>, log: Option<&Arc<SerialLog>>, keys: Option<&Arc<ConsoleKeys>>) -> Result<Arc<dyn SerialBackend>, String> {
-    let label = format!("{tag} serial{n}");
+    let (label, line) = (format!("{tag} serial{n}"), format!("serial{n}"));
     let console = (console(cfg)? == Some(n)).then(|| Console { ci: ci.filter(|_| cfg.ci), log: log.cloned().or_else(|| open_log(cfg, &label)) });
     let is_console = console.is_some();
     let backend = match placed(cfg).into_iter().find(|p| p.0 == n) {
-        Some((_, d, default)) if d.kind == SerialKind::Line => open_line(cfg, &label, &ends(&d.backend)?, default, console),
+        Some((_, d, default)) if d.kind == SerialKind::Line => open_line(cfg, &label, &cfg.serial_ends.apply(&line, ends(&d.backend)?), default, console),
+        Some((_, d, _)) if cfg.serial_ends.has(&line) => return Err(format!("{line} has a {} and a supplied host end", d.kind.name())),
         Some((_, d, _)) => {
             let b = open(n, &d, cfg)?;
             match console {
@@ -239,6 +240,7 @@ pub fn connect(cfg: &MachineConfig, tag: &str, board: &str, n: u8, ci: Option<&A
                 None => b,
             }
         }
+        None if cfg.serial_ends.has(&line) => open_line(cfg, &label, &cfg.serial_ends.apply(&line, vec![]), false, console),
         None => null_serial_backend(),
     };
     let backend = match keys.filter(|_| is_console) {
@@ -257,6 +259,7 @@ pub fn connect_l1_board(cfg: &MachineConfig, tag: &str, chip: [&str; 2], l1: (Op
     let console = console(cfg)?.is_none().then(|| Console { ci: ci.as_ref(), log: open_log(cfg, &label) });
     let mut ends = vec![End::Tcp(l1.0.unwrap_or(8882))];
     ends.extend(l1.1.filter(|_| console.is_none()).map(|log| End::Log(log.into())));
+    let ends = cfg.serial_ends.apply("l1", ends);
     let is_console = console.is_some();
     let mut line = open_line(cfg, &label, &ends, l1.0.is_none(), console);
     if is_console {
@@ -378,6 +381,56 @@ mod tests {
         assert_eq!((s.end("unix"), s.end("log"), s.tcp_port()), (Some("/run/b"), Some("a.log"), Some(8880)));
         s.set_end("log", None);
         assert_eq!(s.backend, ["tcp:8880", "unix:/run/b"]);
+    }
+
+    /// A supplied end carries a line both ways with no port or socket of its own, on the L1 and on a port with no
+    /// entry too. Every other line keeps its listener.
+    #[test]
+    fn a_supplied_end_is_its_lines_only_host_end() {
+        let free = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let open = |port| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        let both_ways = |line: &dyn SerialBackend, end: &CiSerialBackend| {
+            line.send_byte(b'o');
+            assert_eq!(end.drain_guest(), b"o");
+            end.push_host(b"i");
+            assert_eq!(line.recv_byte().unwrap(), b'i');
+        };
+        let (l1, one, two) = (free(), free(), free());
+        let entry = |n, port| format!("[[devices]]\ntype = \"serial\"\nat = \"serial{n}\"\nbackend = \"tcp:{port}\"\n");
+        let mut c = cfg(MachineProfile::TezroIp53, &(entry(1, one) + &entry(2, two))).unwrap();
+        let ends = ["l1", "serial1"].map(|name| {
+            let end = Arc::new(CiSerialBackend::new());
+            c.serial_ends.supply(name, end.clone());
+            end
+        });
+        let lines = [const { std::cell::OnceCell::new() }; 3];
+        let set = |i: usize| { let lines = &lines; move |b: Arc<dyn SerialBackend>| assert!(lines[i].set(b).is_ok()) };
+        connect_l1_board(&c, "test", ["A", "B"], (Some(l1), None), [&set(0), &set(1), &set(2)]).unwrap();
+        assert_eq!([open(l1), open(one), open(two)], [false, false, true]);
+        for (line, end) in lines.iter().zip(&ends) {
+            both_ways(&**line.get().unwrap(), end);
+        }
+
+        let mut onyx2 = cfg(MachineProfile::Onyx2Ip27, "").unwrap();
+        let end = Arc::new(CiSerialBackend::new());
+        onyx2.serial_ends.supply("serial3", end.clone());
+        both_ways(&*connect(&onyx2, "test", "MIO", 3, None, None, None).unwrap(), &end);
+    }
+
+    /// A machine takes ends for its own lines only, and not for one with a device on it.
+    #[test]
+    fn a_supplied_end_for_a_line_that_cannot_have_it_is_refused() {
+        let supply = |mut c: MachineConfig, line: &str| {
+            c.serial_ends.supply(line, null_serial_backend());
+            c
+        };
+        for (profile, line) in [(MachineProfile::IndyIp24, "l1"), (MachineProfile::OctaneIp30, "serial3"), (MachineProfile::FuelIp34, "a")] {
+            let e = crate::workstation::build(supply(cfg(profile, "").unwrap(), line)).err().unwrap();
+            assert!(e.contains(&format!("no serial line \"{line}\"")), "{e}");
+        }
+        let taken = cfg(MachineProfile::IndyIp24, "[[devices]]\ntype = \"spaceball\"\nat = \"serial2\"\n").unwrap();
+        let e = connect(&supply(taken, "serial2"), "test", "SCC", 2, None, None, None).err().unwrap();
+        assert!(e.contains("serial2 has a spaceball"), "{e}");
     }
 
     /// The MIDI types: a SoundFont for the synth, with a gain in range.

@@ -2209,6 +2209,10 @@ pub struct MachineConfig {
     #[serde(skip)]
     pub dns_resolver: Option<std::sync::Arc<dyn crate::net::DnsResolver>>,
 
+    /// Set by a program that runs iris as a library to be the host end of serial lines itself.
+    #[serde(skip)]
+    pub serial_ends: crate::dev::serial_host::SerialEnds,
+
     /// Path to the PROM ROM image.
     #[serde(default = "default_prom")]
     pub prom: String,
@@ -2694,6 +2698,7 @@ impl Default for MachineConfig {
             schema: None,
             skip_failed_disks: false,
             dns_resolver: None,
+            serial_ends: Default::default(),
             prom: default_prom(),
             nvram: default_nvram(),
             nveeprom: default_nveeprom(),

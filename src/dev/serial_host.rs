@@ -13,7 +13,7 @@
 //! from the UART's existing poll. A backend never calls back into the UART.
 
 use std::fs::OpenOptions;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -929,11 +929,56 @@ pub fn unix_serial_backend(path: &str, label: &str) -> Option<Arc<dyn SerialBack
     None
 }
 
-/// One host end of a serial line, as a `backend` string names it.
+/// Library-supplied host ends keyed by [`consoles`](crate::dev::serial_dev::consoles) name (`serial1`+, `l1`).
+/// Supplied lines open no TCP port or Unix socket.
+#[derive(Clone, Default)]
+pub struct SerialEnds(BTreeMap<String, Arc<dyn SerialBackend>>);
+
+impl SerialEnds {
+    /// Make `end` the host end of `line`. It calls [`input_ready`] when its `recv_byte` has something to give.
+    pub fn supply(&mut self, line: &str, end: Arc<dyn SerialBackend>) {
+        self.0.insert(line.into(), end);
+    }
+
+    pub(crate) fn has(&self, line: &str) -> bool {
+        self.0.contains_key(line)
+    }
+
+    /// The host ends of `line`, configured with `ends`: a supplied one replaces all but the logs.
+    pub(crate) fn apply(&self, line: &str, mut ends: Vec<End>) -> Vec<End> {
+        if let Some(end) = self.0.get(line) {
+            ends.retain(|e| matches!(e, End::Log(_)));
+            ends.push(End::Supplied(end.clone()));
+        }
+        ends
+    }
+
+    /// Refuse an end for a line that is not one of the machine's `lines`.
+    pub(crate) fn check(&self, lines: &[String]) -> Result<(), String> {
+        match self.0.keys().find(|name| !lines.contains(name)) {
+            Some(name) => Err(format!("this machine has no serial line \"{name}\": it has {}", lines.join(", "))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::fmt::Debug for SerialEnds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// Have the UARTs read their host ends now: a [`SerialEnds`] end has input.
+pub fn input_ready() {
+    host_io().wake.notify();
+}
+
+/// One host end of a serial line, as a `backend` string names it or a [`SerialEnds`] supplies it.
 pub(crate) enum End {
     Tcp(u16),
     Unix(String),
     Log(String),
+    Supplied(Arc<dyn SerialBackend>),
 }
 
 /// Read a line's `backend` strings: `tcp:PORT` (telnet on 127.0.0.1, 0 takes any free port), `unix:PATH` (raw) or
@@ -973,6 +1018,7 @@ pub(crate) fn open_line(cfg: &MachineConfig, label: &str, ends: &[End], default:
                 None => eprintln!("iris: {label}: port {port} unavailable; is another iris using it?"),
             },
             End::Unix(path) => backends.extend(unix_serial_backend(path, label)),
+            End::Supplied(end) => backends.push(end.clone()),
             End::Log(path) => logs.extend(open_log_at(cfg, Some(path), label)),
         }
     }
