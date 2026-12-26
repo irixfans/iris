@@ -155,12 +155,13 @@ fn channel(v: i64) -> i64 {
 #[inline(always)]
 fn fog_rgb(f: i64, fogc: [i64; 4], c: [i64; 4]) -> [i64; 4] {
     let f8 = clamp(f >> 12, 0, 255);
-    [fog_ch(f8, fogc[0], c[0]), fog_ch(f8, fogc[1], c[1]), fog_ch(f8, fogc[2], c[2]), c[3]]
+    let f9 = add(f8, i64::from(f8 > 128));
+    [fog_ch(f9, fogc[0], c[0]), fog_ch(f9, fogc[1], c[1]), fog_ch(f9, fogc[2], c[2]), c[3]]
 }
 
 #[inline(always)]
-fn fog_ch(f8: i64, fc: i64, c: i64) -> i64 {
-    let q = mul(f8, sub(c, fc)).wrapping_div(255);
+fn fog_ch(f9: i64, fc: i64, c: i64) -> i64 {
+    let q = add(mul(f9, sub(c, fc)), 128) >> 8;
     clamp(add(fc, q), 0, 255)
 }
 
