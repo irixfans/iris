@@ -885,6 +885,30 @@ fn an_antialiased_line_follows_the_measured_coverage() {
     assert_eq!(px(10, 4), 179 * 16 / 64);
 }
 
+/// With blending off coverage changes only alpha, so a logic op lands on
+/// every covered pixel, the faint ones too.
+#[test]
+fn an_unblended_antialiased_line_writes_every_covered_pixel() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = 0x1500_0000;
+    re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+    re.write32(base + BUFMODE_DST, 0x220);
+    re.write64(base + SCISSOR, 0x1000_1000);
+    // GL, AA line, logic op NOT destination onto black.
+    re.write32(base + DRAWMODE, 0x0040_1270);
+    re.write32(base + LOGIC_OP, 10);
+    re.write32(base + PRIMITIVE, 0x0104_0000);
+    re.write32(base + AA_COV, 0x4040);
+    let gl = |c: u32| 0x4800_0000 | c;
+    re.write32(base + AA_LINE, 0);
+    re.write64(base + TRI_V0, (gl(2 * 64) as u64) << 32 | gl(4 * 64 + 16) as u64);
+    re.write64(base + (TRI_V0 + 8) + 0x800, (gl(10 * 64) as u64) << 32 | gl(4 * 64 + 16) as u64);
+    let px = |y: usize| ram.bytes(0x0100_0000 + 512 * y + 4 * 5, 1)[0];
+    // A quarter pixel off the line: coverage 179, 70 and none.
+    assert_eq!((px(4), px(5), px(3)), (255, 255, 0));
+}
+
 /// IRIX reads IntfBuf.ctl for the chip revision it reports: bit 0 set, as
 /// on the real O2 (`IB_CONTROL` in `read_reg`).
 #[test]
