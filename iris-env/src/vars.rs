@@ -123,6 +123,7 @@ vars! {
 
     // ---- Remote access ----
     Text CI_SOCKET = "IRIS_CI_SOCKET", Remote, "iris-ci: the socket to talk to (default: the config's)";
+    Flag MONITOR = "IRIS_MONITOR", Remote, true, "Serve the monitor on its TCP port (0: machines run without it)";
     Text VNC_PASSWORD = "IRIS_VNC_PASSWORD", Remote, "VNC password (prefer IRIS_VNC_PASSWORD_FILE)";
     Text VNC_PASSWORD_FILE = "IRIS_VNC_PASSWORD_FILE", Remote, "File holding the VNC password";
 

@@ -129,8 +129,11 @@ impl Monitor {
 
     /// Bind `addr` and serve it on a new thread. The bind happens before
     /// this returns, so `bound_addr` answers at once whether this monitor
-    /// has its port.
+    /// has its port. With `IRIS_MONITOR` off it does nothing.
     pub fn start_server(self: Arc<Self>, addr: String) {
+        if !iris_env::MONITOR.on() {
+            return;
+        }
         // Fail soft (rather than panic-aborting the whole process) if the
         // port can't be bound — because another iris process is using it
         // (give each its own `monitor_port`), or a previous machine

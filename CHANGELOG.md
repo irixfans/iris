@@ -15,6 +15,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
+- `IRIS_MONITOR=0`, or a program around iris that turns the flag off, runs a machine without the monitor and its port.
 - A disk that cannot be attached ends the start with an error also under `IRIS_EXIT_ON_POWEROFF=0`, which used to start
   without it. The desktop apps still start without an unreadable disk, but not without one the host says is busy, such as
   one another iris is using.

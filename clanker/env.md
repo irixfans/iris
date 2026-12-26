@@ -163,6 +163,7 @@ and empty are off, anything else on. Numbers are decimal or `0x` hex.
 | Variable | Kind | What it does |
 |---|---|---|
 | `IRIS_CI_SOCKET` | text | iris-ci: the socket to talk to (default: the config's) |
+| `IRIS_MONITOR` | flag (on) | Serve the monitor on its TCP port (0: machines run without it) |
 | `IRIS_VNC_PASSWORD` | text | VNC password (prefer IRIS_VNC_PASSWORD_FILE) |
 | `IRIS_VNC_PASSWORD_FILE` | text | File holding the VNC password |
 
