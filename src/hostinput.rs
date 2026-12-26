@@ -517,6 +517,18 @@ impl HostInput {
     }
 }
 
+/// The programmed rate, not a measured one: 60 Hz, or the last mode, while the board has none it
+/// can decode from the guest; always 60 Hz on InfiniteReality.
+fn rate(d: &dyn GfxDisplay) -> String {
+    let t = d.head().timing();
+    let frames = t.refresh_mhz() as f64 / 1000.0;
+    let hz = match t.fields {
+        1 => format!("{frames:.3} Hz"),
+        n => format!("{frames:.3} frames/s, {:.3} retraces/s", frames * n as f64),
+    };
+    format!(" at {hz} ({}x{} total)", t.h_total, t.v_total)
+}
+
 /// blake3 of a frame: width and height as little-endian `u32`s, then each
 /// pixel's red, green and blue bytes.
 fn frame_hash(w: usize, h: usize, px: &[u32]) -> String {
@@ -580,7 +592,7 @@ impl crate::traits::Device for HostInput {
         let out = |w: &mut Box<dyn Write + Send>, s: String| { let _ = writeln!(w, "{s}"); };
         // With nobody watching, the size and the cursor's position are an old frame's.
         if matches!((cmd, sub), ("screen", "" | "info" | "cursor") | ("ptr", "" | "pos" | "move" | "click" | "drag" | "calibrate")) {
-            if let Some(d) = &self.display {
+            if let Some(d) = self.display() {
                 crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
             }
         }
@@ -595,8 +607,9 @@ impl crate::traits::Device for HostInput {
             }
             ("screen", "list") => {
                 for (n, d) in self.displays.iter().enumerate() {
+                    crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
                     let (sw, sh) = { let s = d.screen().lock(); (s.width, s.height) };
-                    out(&mut w, format!("{n}: {sw}x{sh}"));
+                    out(&mut w, format!("{n}: {sw}x{sh}{}", rate(&**d)));
                 }
                 if self.displays.is_empty() {
                     out(&mut w, "no screens (headless)".into());
@@ -605,8 +618,8 @@ impl crate::traits::Device for HostInput {
             }
             ("screen", "info") | ("screen", "") => {
                 let (sw, sh) = self.screen_size();
-                let seq = self.display().map(|d| d.screen().lock().frame_seq).unwrap_or(0);
-                out(&mut w, format!("screen {sw}x{sh} frame {seq}"));
+                let (seq, rate) = self.display().map(|d| (d.screen().lock().frame_seq, rate(&**d))).unwrap_or_default();
+                out(&mut w, format!("screen {sw}x{sh} frame {seq}{rate}"));
                 match self.cursor() {
                     Some(c) => {
                         let (hx, hy) = self.hotspot(&c);
@@ -832,14 +845,11 @@ mod tests {
     /// With nobody watching no frame has the size of a new video mode until one is asked for.
     #[test]
     fn screen_info_shows_a_mode_set_while_nobody_watched() {
-        struct Idle { stop: crate::gfx_display::DisplayStop, renderer: Mutex<Option<Box<dyn crate::display::Renderer>>>, screen: Mutex<crate::disp::Screen> }
+        struct Idle(Arc<crate::display::HeadHandle>);
         impl GfxDisplay for Idle {
-            fn display_stop(&self) -> &crate::gfx_display::DisplayStop { &self.stop }
-            fn renderer_slot(&self) -> &Mutex<Option<Box<dyn crate::display::Renderer>>> { &self.renderer }
-            fn screen(&self) -> &Mutex<crate::disp::Screen> { &self.screen }
-            fn request_screenshot(&self) {}
+            fn head(&self) -> &Arc<crate::display::HeadHandle> { &self.0 }
             fn cycles(&self) -> crate::traits::CyclesPtr { crate::traits::CyclesPtr::dangling() }
-            fn request_frame(&self) { let mut s = self.screen.lock(); (s.width, s.height) = (6, 3); }
+            fn request_frame(&self) { let mut s = self.screen().lock(); (s.width, s.height) = (6, 3); }
         }
         #[derive(Clone, Default)]
         struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -848,11 +858,14 @@ mod tests {
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
         use crate::traits::Device;
-        let display = Idle { stop: Default::default(), renderer: Mutex::new(None), screen: Mutex::new(crate::disp::Screen::new()) };
-        let hi = HostInput::new(Some(Arc::new(display)), Arc::new(Ps2Controller::new(None)));
-        let out = Out::default();
-        hi.execute_command("screen", &["info"], Box::new(out.clone())).unwrap();
-        assert!(String::from_utf8_lossy(&out.0.lock().unwrap()).starts_with("screen 6x3 "));
+        for (sub, want) in [("info", "screen 6x3 "), ("list", "0: 6x3")] {
+            let display = Idle(crate::gfx_display::testing::idle_head());
+            let hi = HostInput::new(Some(Arc::new(display)), Arc::new(Ps2Controller::new(None)));
+            let out = Out::default();
+            hi.execute_command("screen", &[sub], Box::new(out.clone())).unwrap();
+            let said = String::from_utf8_lossy(&out.0.lock().unwrap()).into_owned();
+            assert!(said.starts_with(want), "{said}");
+        }
     }
 
     /// Equal frames hash equal and one changed pixel changes the hash.
@@ -897,8 +910,12 @@ mod tests {
             hi.execute_command("screen", args, Box::new(out.clone()))
                 .map(|()| String::from_utf8(out.0.lock().unwrap().clone()).unwrap())
         };
-        assert_eq!(run(&["list"]).unwrap(), "0: 4x2\n1: 6x3\n");
-        assert!(run(&["info"]).unwrap().starts_with("screen 4x2 frame "));
+        let hz76 = crate::display::VideoTiming { h_total: 1712, v_total: 1079, pixel_clock_hz: 140_250_000, vblank_lines: 55, fields: 1 };
+        assert!(hi.displays[1].head().set_timing(hz76));
+        assert_eq!(run(&["list"]).unwrap(), "0: 4x2 at 60.000 Hz (1688x1066 total)\n1: 6x3 at 75.923 Hz (1712x1079 total)\n");
+        assert!(hi.displays[1].head().set_timing(crate::display::VideoTiming { fields: 2, ..hz76 }));
+        assert!(run(&["list"]).unwrap().ends_with("1: 6x3 at 75.923 frames/s, 151.846 retraces/s (1712x1079 total)\n"));
+        assert_eq!(run(&["info"]).unwrap().lines().next(), Some("screen 4x2 frame 0 at 60.000 Hz (1688x1066 total)"));
         assert!(run(&["1", "info"]).unwrap().starts_with("screen 6x3 frame "));
         assert!(run(&["1", "pix", "5", "2"]).unwrap().starts_with("5,2 = "));
         assert!(run(&["pix", "5", "2"]).unwrap_err().contains("outside the 4x2 screen"));
