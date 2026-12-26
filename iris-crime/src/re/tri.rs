@@ -317,6 +317,17 @@ impl TriFrag {
                 return;
             }
         }
+        // A flat or shaded colour with no test or stage has its own loop: `fragment`'s flags cost per pixel.
+        let ci_shade = self.shaded && (self.dmode >> 4) & 0xf == 0;
+        if self.plain && !self.needs_rgba && !self.zs.on() && !ci_shade {
+            let Some(co) = cbase else { return };
+            let (off, n) = if self.b332 { (self.b332_off, 1) } else if self.half { (self.half_off, 2) } else { (0, self.dst.bd) };
+            for (i, x, y) in pixels(b, b.mask) {
+                let v = if self.shaded { self.pack(self.channels(x as i64, y as i64)) } else { self.flat };
+                CrimeRe::put(r, mem, co + pix_off(i, self.dst.bd) + off, n, v);
+            }
+            return;
+        }
         for (i, x, y) in pixels(b, b.mask) {
             self.fragment(r, mem, x as i32, y as i32, cbase.map(|o| o + pix_off(i, self.dst.bd)), zbase.map(|o| o + pix_off(i, 4)), None);
         }
