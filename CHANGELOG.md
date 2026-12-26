@@ -228,6 +228,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - GL picking reports every hit of a selection pass; only the first came back. InfiniteReality.
 - `glGet` of the raster position's colour index and texture coordinates returns them instead of 0. InfiniteReality.
 - `glGet` of the current colour index returns it instead of 0. InfiniteReality (Onyx2, Onyx 3000).
+- Closing the window no longer crashes iris on the way out when the machine draws on the GPU (`[graphics] raster =
+  "wgpu"`) or has a VNC server; seen with IMPACT, Newport and VPro on an NVIDIA card.
 - IMPACT block fills and VPro drawing are faster on small hosts: fills store whole tile rows at once instead of a
   pixel at a time, and the VPro raster setup does less work per quad. Octane, Indigo2 and the other IMPACT/VPro machines.
 - IMPACT textured drawing is faster in both the raster JIT and the interpreter: the JIT steps its colour and

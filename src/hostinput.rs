@@ -192,15 +192,24 @@ impl HostInput {
     }
 
     /// Steer the pointer onto (x, y), clamped to the screen. `retarget` is
-    /// asked between steps for a newer target (a VNC viewer still moving).
+    /// asked between steps for a newer target (a VNC viewer still moving);
+    /// `stop` set by another thread ends the move early.
     /// Errors when there is no cursor to steer by or it does not move.
-    pub fn move_to(&self, x: i32, y: i32, timeout: Duration,
+    pub fn move_to(&self, x: i32, y: i32, timeout: Duration, stop: &AtomicBool,
                    retarget: &mut dyn FnMut() -> Option<(i32, i32)>) -> Result<MoveResult, String> {
-        let _one = self.seek.lock();
+        // Another move or a calibration can hold this for ten seconds.
+        let _one = loop {
+            if let Some(one) = self.seek.try_lock_for(Duration::from_millis(50)) {
+                break one;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err("the move was stopped".into());
+            }
+        };
         // Not on a further screen: pushing for its corner could take the pointer to the screen beside it.
         if !self.is_further_screen() && !self.calibrated.load(Ordering::Relaxed) {
             // Once: pin the pointer in the corner to know a hotspot exactly.
-            self.calibrate_locked()?;
+            self.calibrate_locked(stop)?;
         }
         let deadline = Instant::now() + timeout;
         let (mut tx, mut ty) = (x, y);
@@ -227,7 +236,7 @@ impl HostInput {
             if ex == 0 && ey == 0 {
                 return Ok(MoveResult::Reached);
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
                 return Ok(MoveResult::Short(ex, ey));
             }
             let gain = *self.gain.lock();
@@ -353,7 +362,7 @@ impl HostInput {
 
     /// Move, then check the move arrived.
     pub fn move_to_exact(&self, x: i32, y: i32) -> Result<(), String> {
-        match self.move_to(x, y, Duration::from_secs(3), &mut || None)? {
+        match self.move_to(x, y, Duration::from_secs(3), &AtomicBool::new(false), &mut || None)? {
             MoveResult::Reached => Ok(()),
             MoveResult::Short(ex, ey) => Err(format!("pointer stopped {ex},{ey} short of {x},{y}")),
         }
@@ -363,16 +372,16 @@ impl HostInput {
     /// glyph's hotspot from where the cursor stops. Returns the hotspot.
     pub fn calibrate(&self) -> Result<(i32, i32), String> {
         let _one = self.seek.lock();
-        self.calibrate_locked()
+        self.calibrate_locked(&AtomicBool::new(false))
     }
 
-    fn calibrate_locked(&self) -> Result<(i32, i32), String> {
+    fn calibrate_locked(&self, stop: &AtomicBool) -> Result<(i32, i32), String> {
         // Keep pushing up-left until the cursor has stayed put for a while
         // although the guest read every packet: then X has it pinned.
         const PINNED: Duration = Duration::from_millis(150);
         let start = Instant::now();
         let mut still: Option<((i32, i32), Instant)> = None;
-        while start.elapsed() < Duration::from_secs(10) {
+        while start.elapsed() < Duration::from_secs(10) && !stop.load(Ordering::Relaxed) {
             let drained = Instant::now();
             while self.ps2.mouse_pending() > 0 && drained.elapsed() < Duration::from_millis(500) {
                 std::thread::sleep(Duration::from_millis(2));
@@ -827,6 +836,21 @@ mod tests {
         other[4] = 1;
         let d = HwCursor { x: 0, y: 0, size: 32, mask: other };
         assert_ne!(c.shape_key(), d.shape_key());
+    }
+
+    /// A move waiting for another one, which can take ten seconds, still ends when it is stopped.
+    #[test]
+    fn a_waiting_move_ends_when_stopped() {
+        let hi = HostInput::new(None, Arc::new(Ps2Controller::new(None)));
+        let (stop, (tx, ended)) = (AtomicBool::new(false), std::sync::mpsc::channel());
+        let other = hi.seek.lock();
+        std::thread::scope(|scope| {
+            scope.spawn(|| tx.send(hi.move_to(1, 1, Duration::ZERO, &stop, &mut || None)).unwrap());
+            stop.store(true, Ordering::Relaxed);
+            let answer = ended.recv_timeout(Duration::from_secs(20));
+            drop(other);
+            assert_eq!(answer, Ok(Err("the move was stopped".into())));
+        });
     }
 
     /// A board that composes no new frame says nothing about whether the

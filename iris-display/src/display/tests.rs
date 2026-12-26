@@ -744,6 +744,70 @@ fn the_thread_runs_and_stops() {
     handle.stop();
 }
 
+/// Says when what the thread holds is freed, and whether by a panic.
+struct Freed(std::sync::mpsc::Sender<bool>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::panicking());
+    }
+}
+
+/// A head that drops the refresh from its compose, or is still composing
+/// when the test drops it.
+struct Last {
+    shared: Weak<Shared>,
+    refresh: Mutex<Option<Refresh>>,
+    composing: std::sync::mpsc::Sender<()>,
+}
+
+impl Head for Last {
+    fn compose(&self, _: &mut Screen, _: Want) -> Composed {
+        drop(self.refresh.lock().take());
+        let _ = self.composing.send(());
+        while self.shared.upgrade().is_some_and(|s| !s.shutdown.load(Ordering::Acquire)) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        Composed::Unchanged
+    }
+}
+
+/// Drop a refresh whose thread is composing, on the thread or here. What the
+/// thread held may be a frame on the GPU, which must not outlive the drop.
+fn drop_while_composing(on_the_thread: bool) -> std::sync::mpsc::Receiver<bool> {
+    let ((freed, was_freed), (composing, composes)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let freed = Freed(freed);
+    let clock = move || {
+        let _ = &freed;
+        monotonic_ns()
+    };
+    let refresh = Refresh { shared: Shared::new(Box::new(clock), Some(Shared::spawn)) };
+    let head = Arc::new(Last { shared: Arc::downgrade(&refresh.shared), refresh: Mutex::new(None), composing });
+    let weak: Weak<dyn Head> = Arc::downgrade(&(head.clone() as Arc<dyn Head>));
+    let handle = refresh.add_head(weak, MachineStatus::detached());
+    let here = if on_the_thread {
+        *head.refresh.lock() = Some(refresh);
+        None
+    } else {
+        Some(refresh)
+    };
+    handle.start();
+    composes.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(here);
+    was_freed
+}
+
+#[test]
+fn dropping_the_refresh_waits_for_its_thread() {
+    assert_eq!(drop_while_composing(false).try_recv(), Ok(false));
+}
+
+#[test]
+fn the_refresh_can_be_dropped_on_its_own_thread() {
+    assert_eq!(drop_while_composing(true).recv_timeout(Duration::from_secs(5)), Ok(false));
+}
+
 #[test]
 fn a_head_is_watched_by_a_window_or_a_reader() {
     let rig = Rig::new();

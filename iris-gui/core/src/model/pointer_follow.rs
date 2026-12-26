@@ -112,7 +112,7 @@ fn run(s: &Shared, input: &HostInput) {
                         _ => None,
                     }
                 };
-                match input.move_to(x, y, Duration::from_millis(400), &mut retarget) {
+                match input.move_to(x, y, Duration::from_millis(400), &s.stop, &mut retarget) {
                     Ok(MoveResult::Reached) | Ok(MoveResult::Short(..)) => {}
                     Err(_) => {
                         if let Some((lx, ly)) = last {

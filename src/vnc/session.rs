@@ -126,11 +126,13 @@ pub(crate) fn serve(s: &Arc<Shared>, mut stream: TcpStream) -> Result<(), String
 
     // Let go of whatever this viewer was holding.
     let c = client.lock();
-    for &k in &c.held_keys {
-        s.input.key(k, false);
-    }
-    if c.vnc_buttons & 7 != 0 {
-        s.pointer.release();
+    if let Some(input) = &*s.input.lock() {
+        for &k in &c.held_keys {
+            input.key(k, false);
+        }
+        if c.vnc_buttons & 7 != 0 {
+            s.pointer.release();
+        }
     }
     match result {
         Err(e) => Err(e),
@@ -193,11 +195,13 @@ fn read_loop(s: &Shared, client: &Mutex<Client>, rd: &mut TcpStream) -> Result<(
                     r
                 };
                 // Wheel up and down come as presses of buttons 4 and 5.
-                if rising & 8 != 0 {
-                    s.input.wheel(1);
-                }
-                if rising & 16 != 0 {
-                    s.input.wheel(-1);
+                if let Some(input) = &*s.input.lock() {
+                    if rising & 8 != 0 {
+                        input.wheel(1);
+                    }
+                    if rising & 16 != 0 {
+                        input.wheel(-1);
+                    }
                 }
                 let mut ps2 = 0;
                 if mask & 1 != 0 { ps2 |= BUTTON_LEFT; }
@@ -242,7 +246,9 @@ fn key(s: &Shared, client: &Mutex<Client>, down: bool, code: Option<KeyCode>) {
         c.held_keys.remove(&code);
     }
     drop(c);
-    s.input.key(code, down);
+    if let Some(input) = &*s.input.lock() {
+        input.key(code, down);
+    }
 }
 
 /// What to send next, or None to keep waiting.

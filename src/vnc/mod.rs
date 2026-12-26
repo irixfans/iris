@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -52,8 +53,9 @@ pub struct Frame {
 }
 
 pub(crate) struct Shared {
-    pub input: Arc<HostInput>,
-    display: Arc<dyn GfxDisplay>,
+    /// None once the server is dropped: a viewer's thread can outlive it, blocked on its
+    /// socket, and must not keep the machine's boards.
+    pub input: Mutex<Option<Arc<HostInput>>>,
     pub frame: Mutex<Frame>,
     /// Signalled on a new frame, and by viewers' readers when they want
     /// their sender to look again.
@@ -70,6 +72,8 @@ pub(crate) struct Shared {
 pub struct VncServer {
     shared: Arc<Shared>,
     addr: SocketAddr,
+    /// The grabber and the pointer driver, which hold the display.
+    threads: Vec<JoinHandle<()>>,
     /// The listener's entry in `ports`.
     _port: crate::ports::PortGuard,
 }
@@ -94,8 +98,7 @@ impl VncServer {
             eprintln!("iris: WARNING: the VNC server on {addr} has no password: anyone who can reach it controls the guest");
         }
         let shared = Arc::new(Shared {
-            input: input.clone(),
-            display,
+            input: Mutex::new(Some(input.clone())),
             frame: Mutex::new(Frame {
                 w: 0, h: 0, px: Arc::new(Vec::new()), tile_gen: Arc::new(Vec::new()),
                 tiles_x: 0, gen: 0, size_gen: 0,
@@ -108,13 +111,14 @@ impl VncServer {
             name: name.to_string(),
             password,
         });
+        let mut threads = Vec::new();
         {
             let s = shared.clone();
-            std::thread::Builder::new().name("VNC-Grab".into()).spawn(move || grab_loop(&s)).unwrap();
+            threads.push(std::thread::Builder::new().name("VNC-Grab".into()).spawn(move || grab_loop(&s, &*display)).unwrap());
         }
         {
             let s = shared.clone();
-            std::thread::Builder::new().name("VNC-Pointer".into()).spawn(move || s.pointer.run(&s.input, &s.stop)).unwrap();
+            threads.push(std::thread::Builder::new().name("VNC-Pointer".into()).spawn(move || s.pointer.run(&input, &s.stop)).unwrap());
         }
         {
             let s = shared.clone();
@@ -143,7 +147,7 @@ impl VncServer {
             }).unwrap();
         }
         eprintln!("iris: VNC server on {addr}");
-        Ok(VncServer { shared, addr, _port: crate::ports::register("tcp", addr, "VNC") })
+        Ok(VncServer { shared, addr, threads, _port: crate::ports::register("tcp", addr, "VNC") })
     }
 
     /// One server per screen: screen N listens N ports above `listen`. Only the
@@ -186,15 +190,21 @@ fn listen_for_screen(listen: &str, n: usize) -> Result<String, String> {
 }
 
 impl Drop for VncServer {
+    /// Nothing of the server holds the display once this returns, so the caller frees the boards.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.changed.notify_all();
+        self.shared.pointer.ready.notify_all();
+        *self.shared.input.lock() = None;
         let _ = std::net::TcpStream::connect(self.addr); // wake accept()
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
 /// Follow the composed frame while anyone watches.
-fn grab_loop(s: &Shared) {
+fn grab_loop(s: &Shared, display: &dyn GfxDisplay) {
     let period = Duration::from_micros(1_000_000 / s.max_fps as u64);
     let mut capturing = false;
     let mut last_seq = None;
@@ -203,7 +213,7 @@ fn grab_loop(s: &Shared) {
         let start = Instant::now();
         let watching = s.clients.load(Ordering::Relaxed) > 0;
         if watching != capturing {
-            s.display.set_capture(watching);
+            display.set_capture(watching);
             capturing = watching;
             last_seq = None;
         }
@@ -213,9 +223,9 @@ fn grab_loop(s: &Shared) {
             s.changed.wait_for(&mut f, Duration::from_millis(200));
             continue;
         }
-        let seq = s.display.screen().lock().frame_seq;
+        let seq = display.screen().lock().frame_seq;
         if last_seq != Some(seq) {
-            if let Some((w, h, seq)) = crate::gfx_display::copy_frame(&*s.display, &mut cur) {
+            if let Some((w, h, seq)) = crate::gfx_display::copy_frame(display, &mut cur) {
                 last_seq = Some(seq);
                 publish(s, w, h, &mut cur);
             }
@@ -226,7 +236,7 @@ fn grab_loop(s: &Shared) {
         }
     }
     if capturing {
-        s.display.set_capture(false);
+        display.set_capture(false);
     }
 }
 
@@ -353,7 +363,8 @@ impl PointerDriver {
                     _ => None,
                 }
             };
-            let steered = input.move_to(x, y, Duration::from_millis(400), &mut retarget);
+            let steered = input.move_to(x, y, Duration::from_millis(400), stop, &mut retarget);
+            if stop.load(Ordering::Relaxed) { return; } // The move was cut short: do not click there.
             let target = target;
             match steered {
                 Ok(MoveResult::Reached) | Ok(MoveResult::Short(..)) => {}
@@ -381,7 +392,10 @@ impl PointerDriver {
 mod tests {
     use super::*;
     use crate::hostinput::{BUTTON_LEFT, BUTTON_RIGHT};
+    use crate::gfx_display::HwCursor;
+    use crate::traits::CyclesPtr;
     use std::io::{Read, Write};
+    use std::net::TcpStream;
 
     #[test]
     fn a_click_on_a_screen_without_the_cursor_presses_nothing() {
@@ -391,6 +405,7 @@ mod tests {
         let viewer_sends = |buttons| {
             let (driver, stop) = (PointerDriver::new(), AtomicBool::new(false));
             driver.push(1, 1, buttons);
+            driver.push(1, 1, buttons); // wait until the first event finishes before stopping
             std::thread::scope(|s| {
                 s.spawn(|| driver.run(&input, &stop));
                 while !driver.queue.lock().is_empty() {
@@ -446,5 +461,68 @@ mod tests {
         // With no cursor, each queued event takes under half a second.
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(input.buttons(), 0);
+    }
+
+    /// A blank screen whose cursor never rests, so the pointer driver is ten seconds finding it,
+    /// and is slow to read, so the driver is inside a look when the server is dropped.
+    struct Restless {
+        head: Arc<crate::display::HeadHandle>,
+        looks: AtomicUsize,
+    }
+
+    impl GfxDisplay for Restless {
+        fn head(&self) -> &Arc<crate::display::HeadHandle> { &self.head }
+        fn cycles(&self) -> CyclesPtr { CyclesPtr::dangling() }
+        fn hw_cursor(&self) -> Option<HwCursor> {
+            let x = self.looks.fetch_add(1, Ordering::Relaxed) as i32;
+            std::thread::sleep(Duration::from_millis(200));
+            Some(HwCursor { x, y: 0, size: 32, mask: vec![1; 32] })
+        }
+    }
+
+    /// The caller frees the machine next: no thread may still hold its display, or a board is
+    /// freed while the process exits. One viewer has stopped reading, one is moving the pointer.
+    #[test]
+    fn a_dropped_server_holds_no_display() {
+        let head = crate::gfx_display::testing::idle_head();
+        {
+            let mut screen = head.screen().lock();
+            (screen.width, screen.height, screen.frame_seq) = (1280, 1024, 1);
+        }
+        let board = Arc::new(Restless { head, looks: AtomicUsize::new(0) });
+        let input = Arc::new(HostInput::new(Some(board.clone()), Arc::new(crate::dev::ps2::Ps2Controller::new(None))));
+        let server = VncServer::start(input, "127.0.0.1:0", None, "test").unwrap();
+        let view = || {
+            let mut s = TcpStream::connect(server.addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            s.write_all(b"RFB 003.008\n\x01\x01").unwrap();
+            let mut hello = [0; 12 + 2 + 4 + 24 + 4];
+            s.read_exact(&mut hello).unwrap();
+            s
+        };
+        // Ask for raw frames of 5 MB until one stays with its sender: the socket is full.
+        let mut stalled = view();
+        let shared = server.shared.clone();
+        assert!(crate::test_board::until(|| shared.frame.lock().w > 0));
+        let holders = || Arc::strong_count(&shared.frame.lock().px);
+        let idle = holders();
+        assert!(crate::test_board::until(|| {
+            stalled.write_all(&[3, 0, 0, 0, 0, 0, 5, 0, 4, 0]).unwrap();
+            (0..50).all(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                holders() > idle
+            })
+        }), "a sender is stuck");
+        let mut moving = view();
+        moving.write_all(&[5, 0, 0, 9, 0, 9]).unwrap();
+        assert!(crate::test_board::until(|| board.looks.load(Ordering::Relaxed) > 3), "the pointer is being moved");
+        assert_eq!(server.clients(), 2);
+
+        let start = Instant::now();
+        drop(server);
+        assert_eq!(Arc::strong_count(&board), 1, "nothing else holds the display");
+        assert!(start.elapsed() < Duration::from_secs(5), "the drop waited {:?}", start.elapsed());
+        assert!(crate::test_board::until(|| shared.clients.load(Ordering::Relaxed) == 1), "the moving viewer is let go");
+        assert!(holders() > idle, "the sender was stuck all along");
     }
 }
