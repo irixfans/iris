@@ -910,12 +910,15 @@ impl OctaneMachine {
     /// Reverse of start order, but graphics last: its stop joins a display
     /// thread, which can fail to end, and the disks must be stopped by then.
     fn stop_devices(&self) {
-        // `devices` ends with the IMPACT boards.
-        for d in self.devices().iter().rev().skip(self.gfx.len()) {
+        // `devices` ends with the VPro and IMPACT boards.
+        for d in self.devices().iter().rev().skip(self.gfx.len() + self.vpro.len()) {
             d.stop();
         }
-        for (_, g) in &self.gfx {
+        for (_, g) in self.gfx.iter().rev() {
             g.stop();
+        }
+        for (_, v) in self.vpro.iter().rev() {
+            v.stop();
         }
     }
 
