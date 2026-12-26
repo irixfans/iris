@@ -36,6 +36,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   IMPACT, VPro, InfiniteReality and Newport's CPU raster.
 - The Origin 2000 takes a Solid IMPACT board (SGI's SI Viz Console) in an XIO slot.
 - On the Origin 2000, IMPACT DMA reads the 8-byte page tables that IRIX builds there; on an Octane it reaches memory above 4 GB.
+- `log gr2 on` now works in a normal build and reports the HQ2 commands and GEDMA transfers the model does not
+  support. GR2 (Indy and Indigo2).
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 - Indy and Indigo2 disk and Ethernet transfers move whole DMA runs instead of a byte at a time, and on hosts with few
