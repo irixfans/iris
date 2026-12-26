@@ -227,6 +227,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - IMPACT with `raster = "wgpu"`: a pixel read (`glReadPixels`, `XGetImage`) wider or longer than its block no longer
   returns stale pixels for the part outside it. Indigo2 and Octane.
 - O2: antialiased lines with blending off write every covered pixel.
+- O2: an antialiased line ending halfway between two pixels no longer draws the outer one.
 - O2: GL lines and shaded points take the stencil and alpha tests, and antialiased lines the stencil test.
 - O2: GL rectangles and flat points take the depth, stencil, alpha and blend stages.
 - O2: textured GL points show their texel instead of the flat colour.

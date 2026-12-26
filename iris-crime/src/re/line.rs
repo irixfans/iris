@@ -300,22 +300,27 @@ impl CrimeRe {
         let (ma, mb, na, nb) = if steep { (a.1, b.1, a.0, b.0) } else { (a.0, b.0, a.1, b.1) };
         // A point covers the pixel its coordinates fall in (4191.984 is row
         // 4191 on the real O2); a line's ends round to the nearest centre.
-        // An antialiased line's ends round half down (an end at 4120.5
-        // starts on 4120, with its end coverage).
-        // Coordinates in 1/64 pixel: v / 64 taken down, half down, or to
-        // the nearest with halves away from zero.
+        // Coordinates in 1/64 pixel: v / 64 taken down, or to the nearest
+        // with halves away from zero.
         let end = |v: i64| -> i32 {
             (if point {
                 div_floor(v, 64)
-            } else if aa {
-                -div_floor(-(v - 32), 64)
             } else if v >= 0 {
                 div_floor(v + 32, 64)
             } else {
                 -div_floor(-v + 32, 64)
             }) as i32
         };
-        let (s0, s1) = (end(ma), end(mb));
+        // An antialiased end halfway between two centres takes the inner one,
+        // whose Antialias.cov value the driver computes.
+        let d: i64 = if mb > ma { 1 } else { -1 };
+        let (s0, s1) = if aa {
+            ((d * div_floor(d * ma + 32, 64)) as i32, (-d * div_floor(-d * mb + 32, 64)) as i32)
+        } else {
+            (end(ma), end(mb))
+        };
+        // Ends inside one sample's interval cross: nothing to draw.
+        let crossed = aa && i64::from(s1 - s0) * d < 0;
         let f = Self::line_frag(r, dst, steep, s0, s1, point, aa);
         let step = if s1 >= s0 { 1 } else { -1 };
         // The minor coordinate at major pixel m, exactly: nnum(m) / nden
@@ -336,6 +341,9 @@ impl CrimeRe {
         let mut put = |mm: i32, nn: i32, cov: u8| if steep { acc.add(nn, mm, cov, true) } else { acc.add(mm, nn, cov, true) };
         let mut m = s0;
         loop {
+            if crossed {
+                break;
+            }
             // An antialiased line draws both ends, each at its coverage.
             if m == s1 && skip_last && s1 != s0 && !aa {
                 break;
