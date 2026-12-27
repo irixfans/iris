@@ -2353,6 +2353,11 @@ pub struct MachineConfig {
     #[serde(default)]
     pub ci_display: bool,
 
+    /// With `ci`, keep each disk's overlay at `PATH.overlay`, as without `ci`,
+    /// so the next run sees the guest's writes.
+    #[serde(default)]
+    pub ci_keep_overlays: bool,
+
     /// Pixels of host trackpad/wheel movement that equal one PS/2 scroll
     /// detent. Lower = faster scroll; higher = slower. Default 40.
     /// Tune if scroll feels too fast or too slow on your hardware.
@@ -2735,6 +2740,7 @@ impl Default for MachineConfig {
             ci: false,
             ci_socket: default_ci_socket(),
             ci_display: false,
+            ci_keep_overlays: false,
             serial_log: None,
             serial_log_overwrite: false,
             serial_log_timestamps: Default::default(),
@@ -2773,6 +2779,11 @@ impl Default for MachineConfig {
 fn is_default_keyboard(k: &KeyboardLayout) -> bool { *k == KeyboardLayout::default() }
 
 impl MachineConfig {
+    /// Whether this run keeps its overlays in the temporary directory.
+    pub fn temporary_overlays(&self) -> bool {
+        self.ci && !self.ci_keep_overlays
+    }
+
     /// The TCP port of the serial console on 127.0.0.1, for a front end to connect to.
     pub fn console_port(&self) -> Option<u16> {
         crate::dev::serial_dev::console_port(self)
@@ -4241,6 +4252,11 @@ pub struct Cli {
     #[arg(long = "ci-display", default_value_t = false)]
     pub ci_display: bool,
 
+    /// With --ci, keep disk overlays beside their images, as without --ci,
+    /// instead of starting each run with empty ones.
+    #[arg(long = "ci-keep-overlays", default_value_t = false)]
+    pub ci_keep_overlays: bool,
+
     /// Write every byte the guest emits on its serial console to this file.
     /// Useful for live tailing during an install.
     #[arg(long = "serial-log", value_name = "FILE")]
@@ -4337,6 +4353,7 @@ impl Cli {
         if self.ci         { cfg.ci         = true; }
         if let Some(p) = &self.ci_socket { cfg.ci_socket = p.clone(); }
         if self.ci_display { cfg.ci_display = true; }
+        if self.ci_keep_overlays { cfg.ci_keep_overlays = true; }
         if let Some(p) = &self.serial_log { cfg.serial_log = Some(p.clone()); }
         if self.serial_log_overwrite { cfg.serial_log_overwrite = true; }
         if let Some(mode) = self.serial_log_timestamps { cfg.serial_log_timestamps = mode; }

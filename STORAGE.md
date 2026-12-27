@@ -196,7 +196,8 @@ writers ruin the filesystem in it. The lock is on `scsi1.raw.overlay.lock`, an
 empty file that stays behind and can be ignored; the lock itself goes with the
 process, however it ends. A `--ci` run keeps its own overlay in the temporary
 directory (`$TMPDIR`, else `/tmp`), so any number can run beside an interactive
-iris.
+iris. With `--ci-keep-overlays` it uses the one beside the image instead, and
+is refused like any other second user.
 
 A CHD's diff is locked the same way, on `PATH.diff.chd.lock`, `--ci` or not:
 a second iris on the same CHD disk is refused, because it would write the same
@@ -326,7 +327,9 @@ directory (`$TMPDIR`, else `/tmp`); on Windows it is TCP `127.0.0.1:19851`.
 default only when they run with the same `TMPDIR`; otherwise give both the
 path, `--ci-socket` to iris and `--socket` or `$IRIS_CI_SOCKET` to iris-ci.
 `--ci` hides the host window unless you add `--ci-display`, while keeping
-offscreen graphics alive for screenshots. Use `--serial-log FILE` to keep a
+offscreen graphics alive for screenshots. Each `--ci` run starts with empty
+overlays in the temporary directory; add `--ci-keep-overlays` to use the ones
+beside the images and keep the guest's writes. Use `--serial-log FILE` to keep a
 transcript of the IRIX console.
 
 ```

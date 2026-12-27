@@ -942,6 +942,7 @@ scsi_deferred_int = true        # needed by OpenBSD/NetBSD; see --no-scsi-deferr
 # ci = false                    # CI control socket (see STORAGE.md)
 # ci_socket = "/tmp/iris.sock"  # default: iris.sock in $TMPDIR, else /tmp; Windows: "127.0.0.1:19851"
 # ci_display = false
+# ci_keep_overlays = false
 # serial_log = "serial1.log"
 # serial_log_overwrite = false  # true: start the serial logs over each run instead of adding to them
 
@@ -1263,6 +1264,7 @@ Automation and debugging
   --ci-socket <PATH>          Socket path (default iris.sock in $TMPDIR, else /tmp;
                               iris-ci must share TMPDIR or be given the path)
   --ci-display                With --ci, keep the window
+  --ci-keep-overlays          With --ci, keep disk overlays beside their images
   --serial-log <FILE>         Log everything the guest prints on its serial console to FILE
   --serial-log-overwrite      Start the serial logs over each run instead of adding to them
   --serial-log-timestamps <MODE>  off (raw), wall (stamp each completed line) or ecs

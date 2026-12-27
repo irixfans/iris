@@ -281,6 +281,7 @@ the first `[section]`, because TOML tables continue until the next header.
 | `ci` | `false` | CI server/serial backend; hides host window unless ci_display, keeps offscreen graphics. |
 | `ci_socket` | `iris.sock` in `$TMPDIR` (else `/tmp`) on Unix; `127.0.0.1:19851` on Windows | Unix path, host:port, or tcp:host:port. |
 | `ci_display` | `false` | Keep host graphics window visible in CI mode. |
+| `ci_keep_overlays` | `false` | Keep disk overlays beside their images in CI mode, so the next run sees the guest's writes. |
 | `mouse_scroll_pixels_per_line` | `40.0` | Host scrolling distance per guest PS/2 detent. |
 | `lock_aspect_ratio` | `true` | Constrain standalone window aspect ratio; false allows letterboxing. |
 | `renderer` | `wgpu` (`gl` without the `wgpu` feature) | What draws the window: `wgpu`, or `gl`. With `wgpu` boards compose on the window's GPU, a VPro or IMPACT whose raster unit is on the GPU shares it, and frames are shown without being read back. A window that cannot get a wgpu device falls back to GL. The iris-gui front end ignores it. |
@@ -717,6 +718,7 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 | `--ci` | CI mode: enable the control socket and apply speed-favoring fidelity shortcuts. Hides the window unless --ci-display is set; offscreen graphics remain active. |
 | `--ci-socket` | Override the default control-socket path (`iris.sock` in `$TMPDIR`, else `/tmp`; `iris-ci` finds it there only under the same `TMPDIR`). |
 | `--ci-display` | With --ci, keep the Newport window visible for interactive test development (deferred rendering at 10–15 fps). |
+| `--ci-keep-overlays` | With --ci, keep disk overlays beside their images, as without --ci, instead of starting each run with empty ones. Two runs cannot share such an overlay. |
 | `--serial-log` | Write every byte the guest emits on its serial console to this file, as `serial_log`. Useful for live tailing during an install. |
 | `--serial-log-overwrite` | Start the serial logs over each run instead of adding to them, as `serial_log_overwrite`. |
 | `--serial-log-timestamps MODE` | `off` (raw transcript), `wall` (prefix each completed serial-log line with a UTC ISO-8601 timestamp) or `ecs` (one JSON document a line), as `serial_log_timestamps`. |

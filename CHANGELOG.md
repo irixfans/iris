@@ -75,6 +75,11 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - The GDB stub reports an error for memory it cannot read, where it returned zeros.
 
+### Automation
+
+- `--ci-keep-overlays` keeps disk overlays beside their images in a `--ci` run, so the control socket can drive a
+  machine whose writes last.
+
 ### Builds
 
 - The emulator is split into workspace crates (CPU, memory, display, each graphics board) and release builds use
