@@ -126,7 +126,7 @@ fn an_onyx_3000_pipe_holds_four_raster_managers() {
 /// channel chips. 0x6f7 starts the display board's part number.
 #[test]
 fn a_dg5_2_pipe_reports_two_channels() {
-    let cfg = KonaConfig::new(Product::Ir2, 1).unwrap().with_display(Some(DisplayBoard::Dg5_2));
+    let cfg = KonaConfig::new(Product::Ir2, 1).unwrap().with_display(Some(DisplayBoard::Dg5_2)).unwrap();
     let block = read_config(&Fixture::with(cfg, Recorder::default()));
     assert_eq!((word(&block, 0x14), word(&block, 0x44), word(&block, 0x20)), (2, 2, 0));
     assert_eq!(word(&block, 0x344), 0xf939_1002);
@@ -142,8 +142,9 @@ fn an_option_board_reports_its_numbers_and_record() {
     for (display, id, numbers, dg, part, name) in [
         (DisplayBoard::Dg5_2, 0xf939_1002, (7, 0), "030-1055-001", "", ""),
         (DisplayBoard::Dg5_2Gvo, 0xf931_1002, (6, 3), "030-1242-001", "030-1184-002", "GVO"),
+        (DisplayBoard::Dg5_2Tvo, 0xf919_1002, (3, 2), "030-1242-001", "030-1511-004", "TVO"),
     ] {
-        let cfg = KonaConfig::new(Product::Ir3, 1).unwrap().with_display(Some(display));
+        let cfg = KonaConfig::new(Product::Ir3, 1).unwrap().with_host(Host::Onyx3000).with_display(Some(display)).unwrap();
         let block = read_config(&Fixture::with(cfg, Recorder::default()));
         assert_eq!((word(&block, 0x344), word(&block, 0x18), word(&block, 0x4c)), (id, numbers.0, numbers.1));
         assert_eq!(word(&block, 0x48), 1);
@@ -152,6 +153,7 @@ fn an_option_board_reports_its_numbers_and_record() {
         assert_eq!((text(0x743, 0x756), text(0x768, 0x776)), (part.into(), name.into()));
         assert_eq!(cfg.with_heads(Some(3)).is_ok(), name != "", "the option's channel can have a window");
     }
+    assert!(KonaConfig::new(Product::Ir3, 1).unwrap().with_display(Some(DisplayBoard::Dg5_2Tvo)).is_err(), "not on an Onyx2");
 }
 
 /// The attach names a pipe InfiniteReality2E when the geometry board's record

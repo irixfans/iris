@@ -113,6 +113,20 @@ pub(super) const DG5_2_GVO: Display = Display {
     ..DG5_2
 };
 
+/// The DG5-2 with the TMDS video option of a published InfiniteReality4 capture. Its identity word is
+/// the plain DG5-2's but for the option type.
+pub(super) const DG5_2_TVO: Display = Display {
+    option: 3,
+    board: BoardSpec { name: "DG5-2", part: "030-1242-001", revision: "K" },
+    option_board: Some(OptionBoard {
+        board: BoardSpec { name: "TVO", part: "030-1511-004", revision: "C" },
+        channel: 0x5e,
+        mask: 0x40,
+        checker: 2,
+    }),
+    ..DG5_2
+};
+
 /// The display generators a pipe can carry, by the name a `kona` entry's `display` uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayBoard {
@@ -122,6 +136,8 @@ pub enum DisplayBoard {
     Dg5_2,
     #[serde(rename = "dg5-2-gvo")]
     Dg5_2Gvo,
+    #[serde(rename = "dg5-2-tvo")]
+    Dg5_2Tvo,
 }
 
 impl DisplayBoard {
@@ -130,6 +146,7 @@ impl DisplayBoard {
             DisplayBoard::Dg5_8 => &DG5_8,
             DisplayBoard::Dg5_2 => &DG5_2,
             DisplayBoard::Dg5_2Gvo => &DG5_2_GVO,
+            DisplayBoard::Dg5_2Tvo => &DG5_2_TVO,
         }
     }
 }
@@ -437,9 +454,12 @@ impl KonaConfig {
     }
 
     /// The display generator board; none leaves the product's usual one.
-    pub fn with_display(mut self, display: Option<DisplayBoard>) -> Self {
+    pub fn with_display(mut self, display: Option<DisplayBoard>) -> Result<Self, String> {
+        if display == Some(DisplayBoard::Dg5_2Tvo) && self.host == Host::Onyx2Deskside {
+            return Err("kona: display dg5-2-tvo: the TVO is an Onyx 3000 option, and no guide lists it for an Onyx2".into());
+        }
         self.display = display;
-        self
+        Ok(self)
     }
 
     /// A window for each of the first `heads` channels, an option board's after the display's own; none is
@@ -861,6 +881,7 @@ pub(in crate) mod tests {
         assert_eq!(DG5_8.word(), 0x51bf_1002);
         assert_eq!(DG5_2.word(), 0xf939_1002);
         assert_eq!(DG5_2_GVO.word(), 0xf931_1002);
+        assert_eq!(DG5_2_TVO.word(), 0xf919_1002);
     }
 
     #[test]

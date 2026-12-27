@@ -3066,7 +3066,7 @@ fn a_gvo_board_loads_its_own_snapshot() {
     use crate::traits::SaveableBoard;
     let fitted = || {
         let host = TestHost::new();
-        Kona::new(KonaConfig::default().with_display(Some(Dg5_2Gvo)), host.clone(), host, crate::tests::test_status(), None).unwrap()
+        Kona::new(KonaConfig::default().with_display(Some(Dg5_2Gvo)).unwrap(), host.clone(), host, crate::tests::test_status(), None).unwrap()
     };
     let (a, b) = (fitted(), fitted());
     a.with_backend(|k| [0xc100, 0xc832, 0xf3ff].into_iter().for_each(|address| k.bus_write(address, address ^ 0x5a)));

@@ -801,11 +801,11 @@ mod tests {
         assert_eq!(c.present().count(), 2, "a reset does not change the board");
     }
 
-    /// A GVO adds its channel, known by its physical number and its own source until told otherwise, says so
+    /// An option board adds its channel, known by its physical number and its own source until told otherwise, says so
     /// in the board configuration, and takes its logic; its picture is the output after the display's.
     #[test]
-    fn a_gvo_adds_a_channel_of_its_own_number() {
-        use crate::ident::{DG5_2, DG5_2_GVO};
+    fn an_option_board_adds_a_channel_of_its_own_number() {
+        use crate::ident::{DG5_2, DG5_2_GVO, DG5_2_TVO};
         let mut c = Channels::new(2).with_count(2).with_option(DG5_2_GVO.option_board);
         assert_eq!(&words(&c.reply(VIDEO_GET_BOARD_CONFIG, &[0]).unwrap())[1..5], &[1, 0x3, 0, 0x10]);
         c.set(VIDEO_LOAD_FORMAT, &format(0xc6, "CCIR601_525_DGO.vfo", 1, 720, 486));
@@ -824,6 +824,11 @@ mod tests {
         let took = |c: &Channels, data: &[u32]| words(&c.reply(VIDEO_LOAD_XILINX, data).unwrap());
         assert_eq!(took(&c, &[0, u32::MAX, 0, 0, 0, 0]), [27, 1, 28]);
         assert_eq!((took(&c, &[0, 16, 1, 2, 3, 4])[1], took(&c, &[0, 17, 0, 0, 0, 0])[1], took(&c, &[1, 1, 0, 0, 0, 0])[1]), (1, 0, 0));
+        // A TVO's channel has another number and the board no logic to load.
+        let tvo = Channels::new(2).with_count(2).with_option(DG5_2_TVO.option_board);
+        assert_eq!(words(&tvo.reply(VIDEO_GET_BOARD_CONFIG, &[0]).unwrap())[4], 0x40);
+        assert!(tvo.reply(VIDEO_GET_CHANNEL_CONFIG, &[0x5e]).is_some() && tvo.reply(VIDEO_GET_CHANNEL_CONFIG, &[0xc6]).is_none());
+        assert_eq!(took(&tvo, &[0, u32::MAX, 0, 0, 0, 0])[1], 0);
         // A plain DG5-2 has neither the channel nor the logic.
         let plain = Channels::new(2).with_count(2).with_option(DG5_2.option_board);
         assert!(plain.reply(VIDEO_GET_CHANNEL_CONFIG, &[0xc6]).is_none());
