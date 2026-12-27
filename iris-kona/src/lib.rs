@@ -100,6 +100,7 @@ mod tables;
 mod tests;
 
 // What a machine needs: the board, its configuration and the flash's size.
+pub use back::display::bus::OptionBoard;
 pub use flash::{flash_file, FLASH_SIZE};
 pub use ident::{DisplayBoard as KonaDisplay, Host as KonaHost, KonaConfig, Product as KonaProduct};
 use back::KonaBackend;
@@ -349,6 +350,23 @@ impl Kona {
             });
         crate::locks::register_mutex_fn("kona pipe", &shared, |s| s.pipe.is_locked());
         Ok(Arc::new(Kona { shared, thread: Mutex::new(None) }))
+    }
+
+    /// Attach an external TVO option board before the pipe starts.
+    pub fn attach_option_board(&self, board: Box<dyn OptionBoard>) -> Result<(), String> {
+        let t = self.thread.lock();
+        if t.is_some() {
+            return Err("kona: cannot attach an option board while the pipe is running".into());
+        }
+        let mut pipe = self.shared.pipe.lock();
+        if pipe.core.cfg.display_board() != KonaDisplay::Dg5_2Tvo {
+            return Err("kona: an external option board requires display dg5-2-tvo".into());
+        }
+        if pipe.backend.has_option_board() {
+            return Err("kona: an option board is already attached".into());
+        }
+        pipe.backend.set_option_board(board);
+        Ok(())
     }
 
     /// A read of `size` bytes at aperture offset `off`: the bus status and
@@ -683,8 +701,13 @@ impl Kona {
 
     /// What a snapshot is of: only a board of the same product, display board and raster managers loads it.
     fn snapshot_metadata(&self) -> String {
-        let cfg = &self.shared.pipe.lock().core.cfg;
-        format!("version = {STATE_VERSION}\nproduct = {:?}\ndisplay = \"{:?}\"\nraster_managers = {}\n", cfg.product.spec().name, cfg.display_board(), cfg.rm_count)
+        let pipe = self.shared.pipe.lock();
+        let cfg = &pipe.core.cfg;
+        let mut out = format!("version = {STATE_VERSION}\nproduct = {:?}\ndisplay = \"{:?}\"\nraster_managers = {}\n", cfg.product.spec().name, cfg.display_board(), cfg.rm_count);
+        if pipe.backend.has_option_board() {
+            out.push_str("option_board = true\n");
+        }
+        out
     }
 
     /// The small state as the bytes `load_state` reads: the register file, the pipe's registers,

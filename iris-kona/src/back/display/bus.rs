@@ -14,7 +14,16 @@ use crate::stream::Stream;
 use std::collections::BTreeMap;
 
 /// The base board's range; the option boards' follows (kona devices/dg/README.md, the table of bus addresses).
-const END: u32 = 0x2000;
+pub(crate) const OPTION_BASE: u32 = 0x2000;
+const END: u32 = OPTION_BASE;
+
+/// External video option board attached to a Kona pipe.
+/// Called with the pipe lock held on `kona-hip` or during stop/reset/drop; must not wait, take an outer lock, or re-enter the pipe.
+/// Lock order is outer lock -> pipe lock -> option-board lock; `request` is never entered with the option-board lock held.
+pub trait OptionBoard: Send {
+    /// Handle one display request (`1` bus write `[addr, val]`, `2` bus read `[addr]`). Return value is used only for bus read.
+    fn request(&mut self, command: u32, data: &[u32]) -> u32;
+}
 
 /// The GVO's logic load control and data.
 const LOGIC_CONTROL: u32 = 0x8900;
