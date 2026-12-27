@@ -200,6 +200,24 @@ fn the_octane_stops_its_disks_before_its_graphics() {
     assert!(!overlap.load(SeqCst), "a disk controller was still running when the graphics stopped");
 }
 
+/// VPro must stop after the SCSI controllers and IOC3, like IMPACT.
+#[test]
+fn the_octane_stops_its_disks_before_vpro() {
+    use crate::traits::Device;
+    let dir = scratch("octane-vpro-order");
+    let cfg = config(&dir, MachineProfile::OctaneIp30, Some(GraphicsBoard::V6));
+    let mut machine = big_stack(move || crate::ip30_machine::OctaneMachine::new(&cfg).expect("Octane"));
+    let (scsi, ioc3) = (machine.scsi.clone(), machine.ioc3.clone());
+    let (probe, overlap) = Probe::watching(move || ioc3.is_running() || scsi.iter().any(|s| s.is_running()));
+    *machine.vpro.first().expect("vpro").1.display().renderer_slot().lock() = Some(Box::new(probe.clone()));
+    machine.restart_peripherals();
+    assert!(!machine.scsi.is_empty() && machine.scsi.iter().all(|s| s.is_running()), "the SCSI controllers are running");
+    assert!(machine.ioc3.is_running(), "IOC3 is running");
+    machine.stop();
+    assert!(probe.stopped.load(SeqCst), "the display thread released its renderer");
+    assert!(!overlap.load(SeqCst), "a disk controller was still running when VPro stopped");
+}
+
 /// A recording opened before `start` replays: the fixed video mode is already
 /// on the board when its starting state is saved.
 #[cfg(feature = "gputrace")]
