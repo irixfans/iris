@@ -238,9 +238,7 @@ impl Dac {
 }
 
 impl DacDraw {
-    /// Draw the cursor into `out`, a frame `stride` pixels a row, top row first, `w` x `h` of it
-    /// the screen. Value 3 is the foreground, 2 the background; 0 and 1 leave the frame.
-    pub fn draw(&self, out: &mut [u32], stride: usize, w: usize, h: usize) {
+    fn draw_in(&self, fg: u32, bg: u32, out: &mut [u32], stride: usize, w: usize, h: usize) {
         for r in 0..SIZE {
             let y = self.y0 + r as i32;
             if y < 0 || y >= h as i32 {
@@ -252,12 +250,24 @@ impl DacDraw {
                     continue;
                 }
                 match self.cursor.pixel(c, r) {
-                    3 => out[y as usize * stride + x as usize] = self.foreground,
-                    2 => out[y as usize * stride + x as usize] = self.background,
+                    3 => out[y as usize * stride + x as usize] = fg,
+                    2 => out[y as usize * stride + x as usize] = bg,
                     _ => {}
                 }
             }
         }
+    }
+
+    /// Draw the cursor into `out`, a frame `stride` pixels a row, top row first, `w` x `h` of it
+    /// the screen. Value 3 is the foreground, 2 the background; 0 and 1 leave the frame.
+    pub fn draw(&self, out: &mut [u32], stride: usize, w: usize, h: usize) {
+        self.draw_in(self.foreground, self.background, out, stride, w, h);
+    }
+
+    /// Draw the cursor using the DAC's 10-bit colours packed as `x2b10g10r10` (red low).
+    pub fn draw_wide(&self, out: &mut [u32], stride: usize, w: usize, h: usize) {
+        let wide = |c: [u16; 3]| (c[2] as u32 & 0x3ff) << 20 | (c[1] as u32 & 0x3ff) << 10 | (c[0] as u32 & 0x3ff);
+        self.draw_in(wide(self.cursor.foreground), wide(self.cursor.background), out, stride, w, h);
     }
 }
 
@@ -453,5 +463,17 @@ mod tests {
         let (a, b) = (d.draw(0, |c| c[0] as u32).unwrap(), e.draw(0, |c| c[0] as u32).unwrap());
         assert_eq!((a.x0, a.y0, a.foreground), (b.x0, b.y0, b.foreground));
         assert_eq!(a.cursor.census(), b.cursor.census());
+    }
+
+    #[test]
+    fn draw_wide_uses_ten_bit_x2b10g10r10_colours() {
+        let rows: Vec<(&[u8], &[u8])> = vec![(&[0x80, 0, 0, 0, 0, 0, 0, 0], &[0xc0, 0, 0, 0, 0, 0, 0, 0])];
+        let c = DacCursor::from_request(&request(0, 64, &rows)).unwrap();
+        let draw = DacDraw { x0: 1, y0: 0, foreground: 0, background: 0, cursor: Arc::new(c) };
+        let mut out = vec![7u32; 4];
+        draw.draw_wide(&mut out, 4, 4, 1);
+        assert_eq!(out[1], (0x155u32 << 20) | (0u32 << 10) | 0x3ff);
+        assert_eq!(out[2], (0x0ccu32 << 20) | (0x0bbu32 << 10) | 0x0aa);
+        assert_eq!((out[0], out[3]), (7, 7));
     }
 }

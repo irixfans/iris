@@ -123,6 +123,9 @@ pub struct Baked {
     cmap: Vec<u32>,
     /// Direct colour's bytes through the gamma RAM, by channel (red, green, blue).
     lut: [[u8; 256]; 3],
+    /// When true, `cmap`, `cursor` colours, and `lut_wide` hold `x2b10g10r10` (red low).
+    wide: bool,
+    lut_wide: [[u16; 256]; 3],
     windows: [Window; IDS],
     default: bool,
     /// Some popup or overlay window is decoded, so a frame has layers to compose.
@@ -186,7 +189,7 @@ impl Default for Tables {
             cursor_pos: 0,
             dac: Dac::default(),
             blank: false,
-            baked: Arc::new(Baked { cmap: vec![BLACK; ENTRIES], lut: [[0; 256]; 3], windows: [Window::Textport; IDS], default: true, layers: false, cursor: None, dac_cursor: Default::default(), blank: false }),
+            baked: Arc::new(Baked { cmap: vec![BLACK; ENTRIES], lut: [[0; 256]; 3], wide: false, lut_wide: [[0; 256]; 3], windows: [Window::Textport; IDS], default: true, layers: false, cursor: None, dac_cursor: Default::default(), blank: false }),
             dropped: 0,
         };
         t.rebake_all();
@@ -262,17 +265,19 @@ impl Tables {
         self.baked.clone()
     }
 
-    /// One gamma output: entry `v12` of colour `ch`'s table in the page channel 0
-    /// selects (its set-up word's bits 3:0; the page of a channel is chosen per
-    /// channel, established), or `v12` itself with no gamma loaded or the channel's
-    /// no-gamma bit (5) set. Only bank 0 of the load address is read.
-    fn gamma_out(&self, ch: usize, v12: u32) -> u32 {
+    /// One gamma output (12 bits): entry `v12` of colour `ch`'s table in channel 0's page,
+    /// or `v12` itself when no gamma is loaded or NO_GAMMA is set.
+    fn gamma12(&self, ch: usize, v12: u32) -> u32 {
         if self.gamma_loaded && ChannelSetup::NO_GAMMA.get(self.channel0) == 0 {
             let address = GammaAddress::PAGE.put(GammaAddress::COLOUR.put(v12, ch as u32), ChannelSetup::GAMMA_PAGE.get(self.channel0));
-            narrow(self.gamma[address as usize] as u32)
+            self.gamma[address as usize] as u32
         } else {
-            narrow(v12)
+            v12
         }
+    }
+
+    fn gamma_out(&self, ch: usize, v12: u32) -> u32 {
+        narrow(self.gamma12(ch, v12))
     }
 
     /// A 10:10:10 word as the scan-out shows it: each component widened to 12
@@ -284,6 +289,33 @@ impl Tables {
     fn through_gamma(&self, e: u32) -> u32 {
         let w10 = |c: u32| c << 2 | c >> 8;
         BLACK | self.gamma_out(2, w10(e & 0x3ff)) << 16 | self.gamma_out(1, w10((e >> 10) & 0x3ff)) << 8 | self.gamma_out(0, w10((e >> 20) & 0x3ff))
+    }
+
+    fn through_gamma_wide(&self, e: u32) -> u32 {
+        let w10 = |c: u32| c << 2 | c >> 8;
+        let out = |ch: usize, c: u32| self.gamma12(ch, w10(c & 0x3ff)) >> 2;
+        out(2, e) << 20 | out(1, e >> 10) << 10 | out(0, e >> 20)
+    }
+
+    /// Built on demand for 10-bit GVO scan-out so 8-bit monitor loads pay no extra work.
+    pub fn baked_wide(&self) -> Baked {
+        let mut b = (*self.baked).clone();
+        b.wide = true;
+        for (i, c) in b.cmap.iter_mut().enumerate() {
+            *c = self.through_gamma_wide(self.raw[i]);
+        }
+        for c in 0..256u32 {
+            for ch in 0..3 {
+                b.lut_wide[ch][c as usize] = (self.gamma12(ch, c << 4 | c >> 4) >> 2) as u16;
+            }
+        }
+        if let Some(cur) = &mut b.cursor {
+            let at = self.cursor_at as usize;
+            if let Some(g) = self.cursor_ram.get(at..at + CURSOR_SLOT) {
+                (cur.third, cur.fg, cur.bg) = (self.through_gamma_wide(g[256]), self.through_gamma_wide(g[257]), self.through_gamma_wide(g[258]));
+            }
+        }
+        b
     }
 
     /// Redo the colour map entries `from..to` of the snapshot.
@@ -583,13 +615,28 @@ impl Baked {
 
     /// Draw `channel`'s DAC cursor over the composed frame, as `draw_cursor` does the XMAP's.
     pub fn draw_dac_cursor(&self, channel: usize, out: &mut [u32], stride: usize, w: usize, h: usize) {
-        if let Some(d) = &self.dac_cursor[channel] {
+        if let Some(Some(d)) = self.dac_cursor.get(channel) {
             d.draw(out, stride, w, h);
+        }
+    }
+
+    /// Draw `channel`'s 10-bit DAC cursor (`x2b10g10r10`) over a wide composed frame.
+    pub fn draw_dac_cursor_wide(&self, channel: usize, out: &mut [u32], stride: usize, w: usize, h: usize) {
+        if let Some(Some(d)) = self.dac_cursor.get(channel) {
+            d.draw_wide(out, stride, w, h);
         }
     }
 
     pub fn is_default(&self) -> bool {
         self.default
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.wide
+    }
+
+    pub fn black(&self) -> u32 {
+        if self.wide { 0 } else { BLACK }
     }
 
     pub fn window(&self, id: usize) -> Window {
@@ -625,9 +672,13 @@ impl Baked {
         self.cmap[base as usize..base as usize + 4096].try_into().expect("the window was checked against the table")
     }
 
-    /// A direct-colour word `0x00RRGGBB` as an opaque `0xAABBGGRR` pixel, through
-    /// the gamma RAM.
+    /// A direct-colour word `0x00RRGGBB` as an opaque `0xAABBGGRR` pixel (or `x2b10g10r10` when wide),
+    /// through the gamma RAM.
     pub fn direct(&self, word: u32) -> u32 {
+        if self.wide {
+            let l = &self.lut_wide;
+            return (l[2][(word & 0xff) as usize] as u32) << 20 | (l[1][((word >> 8) & 0xff) as usize] as u32) << 10 | l[0][((word >> 16) & 0xff) as usize] as u32;
+        }
         BLACK | (self.lut[2][(word & 0xff) as usize] as u32) << 16 | (self.lut[1][((word >> 8) & 0xff) as usize] as u32) << 8 | self.lut[0][((word >> 16) & 0xff) as usize] as u32
     }
 
