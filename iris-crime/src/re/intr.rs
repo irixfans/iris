@@ -4,8 +4,9 @@
 use std::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{CrimeRe, IB_CONTROL, IB_HW_DEPTH};
+use super::{Engine, IB_CONTROL, IB_HW_DEPTH};
 use crate::irq::{InterruptController, IrqLine};
+use crate::ram::Ram;
 
 const EMPTY: u8 = 1;
 const FULL: u8 = 2;
@@ -30,7 +31,7 @@ impl Conditions {
     }
 }
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     /// Wire the three conditions into CRIME.
     pub fn connect_irq(&self, crime: Arc<dyn InterruptController>) {
         let _ = self.intr.lines.set(std::array::from_fn(|n| IrqLine::new(crime.clone(), 25 + n as u32)));

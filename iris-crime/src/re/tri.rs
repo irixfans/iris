@@ -160,7 +160,7 @@ impl ZsTest {
     /// Test depth `zs` against the word at `zo` and update it; false drops the
     /// fragment. GL order, stencil first: which test fails picks the op.
     #[inline(always)]
-    pub(super) fn test(&self, mem: &mut RamWindow, zo: usize, zs: u32) -> bool {
+    pub(super) fn test<V: RamView>(&self, mem: &mut Mem<V>, zo: usize, zs: u32) -> bool {
         let old = CrimeRe::get_px(mem, zo, 4);
         let (sd, zd) = (old >> 24, old & 0xff_ffff);
         // Depth alone first: the stencil ops cost lines 6% more instructions.
@@ -246,7 +246,7 @@ impl TriFrag {
 
     /// The source colour at a pixel as RGBA, before fog and packing.
     #[inline(always)]
-    fn rgba_tex<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
+    fn rgba_tex<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
         match &self.tex {
             Some(t) => self.rgba_textured(r, mem, t, px, py, own),
             None => match own {
@@ -261,7 +261,7 @@ impl TriFrag {
     /// return their colour in place, where the shared exit copied it from
     /// words just written and stalled for as long as the rest of the pixel.
     #[inline(never)]
-    fn rgba_textured<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, t: &Texture, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
+    fn rgba_textured<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, t: &Texture, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
         let (dx, dy) = (px - self.rx, py - self.ry);
         if self.qp.at(dx, dy) == 0 {
             return own.unwrap_or(self.cref);
@@ -285,7 +285,7 @@ impl TriFrag {
     }
 
     #[inline(always)]
-    fn rgba_at<R: RegFile + ?Sized>(&self, r: &R, mem: &RamWindow, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
+    fn rgba_at<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &Mem<V>, px: i64, py: i64, own: Option<[u32; 4]>) -> [u32; 4] {
         let c = self.rgba_tex(r, mem, px, py, own);
         if !self.fog {
             return c;
@@ -307,7 +307,7 @@ impl TriFrag {
     }
 
     /// The interpreter's block kernel: every fragment of `b`.
-    pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8) {
+    pub(super) fn block<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, b: &Block8) {
         let cbase = block_base(r, mem, self.dst, b);
         let zbase = if self.zs.on() { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
@@ -338,7 +338,7 @@ impl TriFrag {
     /// `own` pixel, in the destination's type and as RGBA, is its colour.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn fragment<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: i32, y: i32, co: Option<usize>, zo: Option<usize>, own: Option<(u32, [u32; 4])>) {
+    pub(super) fn fragment<R: RegFile + ?Sized, V: RamView>(&self, r: &R, mem: &mut Mem<V>, x: i32, y: i32, co: Option<usize>, zo: Option<usize>, own: Option<(u32, [u32; 4])>) {
         let (px, py) = (x as i64, y as i64);
         // GL order: the alpha test before the depth test, so a rejected
         // fragment leaves depth alone.
@@ -433,7 +433,7 @@ impl Edges {
 
     /// Hand every covered 8x8 block, its mask cut by `clip`, to `run`.
     #[inline(always)]
-    pub(super) fn walk(&self, mem: &mut RamWindow, clip: &Clip, mut run: impl FnMut(&mut RamWindow, &Block8)) {
+    pub(super) fn walk<V: RamView>(&self, mem: &mut Mem<V>, clip: &Clip, mut run: impl FnMut(&mut Mem<V>, &Block8)) {
         if self.x0 > self.x1 || self.y0 > self.y1 {
             return;
         }
@@ -502,7 +502,7 @@ impl Edges {
     }
 }
 
-impl CrimeRe {
+impl<M: Ram> Engine<M> {
     /// A triangle: three vertices at 0x2080/0x2088/0x2090 (x in the high
     /// word, y in the low), floats biased by 2^17 so the mantissa holds
     /// 13.6 fixed point, plus the signed window offset. Colour from the
@@ -689,7 +689,7 @@ impl CrimeRe {
         };
         f.cref = f.channels(rx, ry);
         // A flat colour-index triangle (pixel type 0) takes its index
-        // from FG as it stands, its low bits, as points, lines and
+        // from FG as it stands, the low byte, as points, lines and
         // rectangles do: read as RGBA it is the red channel, FG >> 24,
         // which drew gr_osview's index-2 bars as index 0.
         let (ci_shift, ci_mask) = Self::ci_form(dmode);
@@ -702,7 +702,7 @@ impl CrimeRe {
     }
 
     /// GL pixel transfers' fragment state, if a stage is on. That each pixel runs
-    /// the stages is inferred.
+    /// the stages is inferred (crime devices/re/refused-states.md).
     pub(super) fn xfer_frag(&self, r: &PipeRegs, dst: Buf, x: i32, y: i32) -> Option<TriFrag> {
         let dm = r[(DRAWMODE / 4) as usize];
         let stages = draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::TEXTURE | draw::FOG;
