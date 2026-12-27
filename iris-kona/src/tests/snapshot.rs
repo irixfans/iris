@@ -261,3 +261,124 @@ fn a_snapshot_of_another_state_version_is_refused() {
     b.restore_snapshot_parts(&metadata, &parts).unwrap();
     assert!(b.snapshot_parts().unwrap() != before, "the parts it refused would have changed it");
 }
+
+struct StubOption {
+    log: Arc<Mutex<Vec<(u32, Vec<u32>)>>>,
+    reply: u32,
+}
+
+impl OptionBoard for StubOption {
+    fn request(&mut self, command: u32, data: &[u32]) -> u32 {
+        self.log.lock().push((command, data.to_vec()));
+        if command == VIDEO_BUS_READ { self.reply } else { 0 }
+    }
+}
+
+fn tvo_board() -> (Arc<TestHost>, Arc<Kona>) {
+    let host = TestHost::new();
+    let cfg = KonaConfig::new(KonaProduct::Ir3, 1)
+        .unwrap()
+        .with_host(KonaHost::Onyx3000)
+        .with_display(Some(KonaDisplay::Dg5_2Tvo))
+        .unwrap();
+    let kona = Kona::new(cfg, host.clone(), host.clone(), test_status(), None).unwrap();
+    (host, kona)
+}
+
+fn video_req(cmd: u32, data: &[u32]) -> Stores {
+    let sum = data.iter().copied().fold(cmd, u32::wrapping_add);
+    let mut words = Vec::with_capacity(data.len() + 2);
+    words.push(cmd);
+    words.extend_from_slice(data);
+    words.push(sum);
+    token(DISPLAY_GENERATOR_REQUEST_CARRIER, &words)
+}
+
+#[test]
+fn option_board_receives_only_option_bus_requests_and_checks_attach_rules() {
+    let non_tvo = board();
+    let stub = |reply| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (log.clone(), Box::new(StubOption { log, reply }) as Box<dyn OptionBoard>)
+    };
+    assert!(non_tvo.attach_option_board(stub(0).1).is_err());
+
+    let (host, kona) = tvo_board();
+    let (log, opt) = stub(0x1234_5678);
+    kona.attach_option_board(opt).unwrap();
+    assert!(kona.attach_option_board(stub(0).1).is_err(), "double attach refused");
+
+    // Register a return page at 0x10000 for VIDEO_BUS_READ replies.
+    feed(&kona, &plain(&[0x1f2, 0x1000_0010, 0, 0x4000]));
+    // Base-board bus write (< 0x2000), indirect write, and non-bus video request stay in iris.
+    feed(&kona, &video_req(VIDEO_BUS_WRITE, &[0x245, 0xaaaa]));
+    assert_eq!(kona.test_write(0x8003c0, 4, 0x6000), BUS_OK);
+    assert_eq!(kona.test_write(0x8003d0, 4, 0x5555), BUS_OK);
+    feed(&kona, &video_req(VIDEO_TEMP_BLANK, &[1]));
+    assert!(log.lock().is_empty(), "non-option or indirect accesses must not forward");
+
+    // Option-range bus write and read (>= 0x2000) forward to OptionBoard.
+    feed(&kona, &video_req(VIDEO_BUS_WRITE, &[0x6004, 0xdead_beef]));
+    feed(&kona, &video_req(VIDEO_BUS_READ, &[0x6004]));
+    assert_eq!(*log.lock(), vec![(VIDEO_BUS_WRITE, vec![0x6004, 0xdead_beef]), (VIDEO_BUS_READ, vec![0x6004])]);
+    assert_eq!(host.word(0x10008), 1);
+    assert_eq!(host.word(0x1000c), 0x1234_5678);
+
+    // Base-board read (< 0x2000) still reads back from iris's own bus storage.
+    feed(&kona, &video_req(VIDEO_BUS_READ, &[0x245]));
+    assert_eq!(host.word(0x1000c), 0xaaaa);
+    assert_eq!(log.lock().len(), 2);
+
+    // Attaching while running is refused.
+    let (_, running) = tvo_board();
+    Device::start(&*running);
+    assert!(running.attach_option_board(stub(0).1).is_err());
+    Device::stop(&*running);
+}
+
+#[test]
+fn option_board_drains_queued_requests_on_stop() {
+    let (_, kona) = tvo_board();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    kona.attach_option_board(Box::new(StubOption { log: log.clone(), reply: 0 })).unwrap();
+
+    // Queue while running on kona-hip, then stop.
+    Device::start(&*kona);
+    for &(off, val) in &video_req(VIDEO_BUS_WRITE, &[0x6100, 0x11]) {
+        assert_eq!(kona.bus_write(u64::from(off), 4, u64::from(val)), BUS_OK);
+    }
+    Device::stop(&*kona);
+
+    // Queue while stopped; stop() drains inline on the caller's thread.
+    for &(off, val) in &video_req(VIDEO_BUS_WRITE, &[0x6104, 0x22]) {
+        assert_eq!(kona.bus_write(u64::from(off), 4, u64::from(val)), BUS_OK);
+    }
+    Device::stop(&*kona);
+
+    assert_eq!(*log.lock(), vec![(VIDEO_BUS_WRITE, vec![0x6100, 0x11]), (VIDEO_BUS_WRITE, vec![0x6104, 0x22])]);
+}
+
+#[test]
+fn option_board_snapshot_requires_matching_attachment() {
+    let stub = || Box::new(StubOption { log: Arc::new(Mutex::new(Vec::new())), reply: 0 }) as Box<dyn OptionBoard>;
+    let (_, with_a) = tvo_board();
+    with_a.attach_option_board(stub()).unwrap();
+    feed(&with_a, &plain(&[1, TEXTPORT_SET_COLOUR, 7]));
+    let (meta_with, parts_with) = with_a.snapshot_parts().unwrap();
+    assert!(meta_with.contains("option_board = true"));
+
+    let (_, bare_b) = tvo_board();
+    let before = bare_b.snapshot_parts().unwrap();
+    assert!(bare_b.restore_snapshot_parts(&meta_with, &parts_with).is_err());
+    assert!(bare_b.snapshot_parts().unwrap() == before, "refused load must not alter board");
+
+    let (_, with_b) = tvo_board();
+    with_b.attach_option_board(stub()).unwrap();
+    with_b.restore_snapshot_parts(&meta_with, &parts_with).unwrap();
+    assert!(with_b.snapshot_parts().unwrap() == (meta_with, parts_with));
+
+    // A snapshot saved without an option board is refused by a board with one.
+    let (meta_bare, parts_bare) = bare_b.snapshot_parts().unwrap();
+    assert!(!meta_bare.contains("option_board"));
+    assert!(with_b.restore_snapshot_parts(&meta_bare, &parts_bare).is_err());
+}

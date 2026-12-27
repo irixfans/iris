@@ -234,6 +234,7 @@ pub struct KonaBackend {
     /// The display generator's channels, which the video commands set.
     channels: display::channels::Channels,
     bus: Bus,
+    option_board: Option<Box<dyn display::bus::OptionBoard>>,
     /// What the texture commands did.
     tex_counts: gl::texture::TexCounts,
     pix_counts: gl::pixels::Counts,
@@ -304,6 +305,7 @@ impl KonaBackend {
             dac_cursor_refused: 0,
             channels: display::channels::Channels::new(cfg.rm_count).with_count(cfg.display().channels as usize).with_memory(cfg.spec().frame_memory).with_option(cfg.display().option_board),
             bus: Bus::new(cfg.display()),
+            option_board: None,
             tex_counts: Default::default(),
             pix_counts: Default::default(),
             query_counts: Default::default(),
@@ -449,6 +451,14 @@ impl KonaBackend {
         }
     }
 
+    pub fn set_option_board(&mut self, board: Box<dyn display::bus::OptionBoard>) {
+        self.option_board = Some(board);
+    }
+
+    pub fn has_option_board(&self) -> bool {
+        self.option_board.is_some()
+    }
+
     /// A word on the display bus, from either of the host's ways to it.
     fn bus_write(&mut self, address: u32, value: u32) {
         self.bus.write(address, value);
@@ -457,6 +467,25 @@ impl KonaBackend {
 
     pub fn bus_read(&self, address: u32) -> u32 {
         crate::ident::class_word(&self.cfg, address).unwrap_or_else(|| self.bus.read(address))
+    }
+
+    fn video_bus_write(&mut self, address: u32, value: u32) {
+        if address >= display::bus::OPTION_BASE {
+            if let Some(opt) = self.option_board.as_mut() {
+                opt.request(VIDEO_BUS_WRITE, &[address, value]);
+                return;
+            }
+        }
+        self.bus_write(address, value);
+    }
+
+    fn video_bus_read(&mut self, address: u32) -> u32 {
+        if address >= display::bus::OPTION_BASE {
+            if let Some(opt) = self.option_board.as_mut() {
+                return opt.request(VIDEO_BUS_READ, &[address]);
+            }
+        }
+        self.bus_read(address)
     }
 
     /// The bulk state as parts (see `snapshot`), after every queued raster job has run.
@@ -1539,9 +1568,10 @@ impl KonaBackend {
                     None => self.dac_cursor_refused += 1,
                 }
             }
-            Job::Video { command: VIDEO_BUS_WRITE, data: &[address, value, ..] } => self.bus_write(address, value),
+            Job::Video { command: VIDEO_BUS_WRITE, data: &[address, value, ..] } => self.video_bus_write(address, value),
             Job::Video { command: VIDEO_BUS_READ, data: &[address, ..] } => {
-                port.post_return(VIDEO_REPLY_OFFSET, &display::channels::framed(BUS_READ_REPLY, &[self.bus_read(address)]));
+                let word = self.video_bus_read(address);
+                port.post_return(VIDEO_REPLY_OFFSET, &display::channels::framed(BUS_READ_REPLY, &[word]));
             }
             Job::Video { command, data } => {
                 if command == VIDEO_LOAD_XILINX && self.channels.takes_logic(data) {
