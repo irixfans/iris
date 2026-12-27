@@ -152,6 +152,31 @@ pub struct Part {
     pub h: usize,
 }
 
+/// Pixel packing requested from `Kona::scanout_as`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanoutFormat {
+    /// 8-bit opaque `0xAABBGGRR` (red in bits 7:0), matching the standard scan-out.
+    Abgr8888,
+    /// 10-bit `x2b10g10r10` (red in bits 9:0, top two bits zero).
+    X2b10g10r10,
+}
+
+#[inline]
+fn widen_abgr(p: u32) -> u32 {
+    let w = |c: u32| (c << 2) | (c >> 6);
+    w((p >> 16) & 0xff) << 20 | w((p >> 8) & 0xff) << 10 | w(p & 0xff)
+}
+
+/// Apply GVO control register (`0xc006`) bits 10:9 low-bit mode to one 10-bit component.
+#[inline]
+pub(crate) fn gvo_low_bits(c: u32, mode: u32) -> u32 {
+    match mode {
+        0 => c & !3,
+        3 => (c & !3) | ((c >> 8) & 3),
+        _ => c,
+    }
+}
+
 /// What a video output shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Picture {
@@ -176,15 +201,26 @@ pub fn compose(store: &PixelStore, word: usize, map: &ColourMap, tables: &Baked,
         // The scan-out shows black; the store is left as it is.
         let (w, h) = (store.width() as usize, store.height() as usize);
         assert!(out.len() >= stride * h.saturating_sub(1) + w, "the frame buffer is too small");
-        (0..h).for_each(|y| out[y * stride..y * stride + w].fill(0xff00_0000));
+        (0..h).for_each(|y| out[y * stride..y * stride + w].fill(tables.black()));
         return;
     }
     if tables.is_default() {
-        return compose_default(store, word, map, out, stride);
+        compose_default(store, word, map, out, stride);
+        if tables.is_wide() {
+            let (w, h) = (store.width() as usize, store.height() as usize);
+            for y in 0..h {
+                out[y * stride..y * stride + w].iter_mut().for_each(|p| *p = widen_abgr(*p));
+            }
+        }
+        return;
     }
     let (w, h) = (store.width() as usize, store.height() as usize);
     compose_part(store, word, map, tables, Part { x: 0, y: 0, w, h }, out, stride);
-    tables.draw_dac_cursor(0, out, stride, w, h);
+    if tables.is_wide() {
+        tables.draw_dac_cursor_wide(0, out, stride, w, h);
+    } else {
+        tables.draw_dac_cursor(0, out, stride, w, h);
+    }
 }
 
 /// `compose` for `part` of the managed area, which must be inside it, without the blank and the DAC
@@ -214,6 +250,7 @@ fn compose_part(store: &PixelStore, word: usize, map: &ColourMap, tables: &Baked
                 end += 1;
             }
             match tables.window(id) {
+                Window::Textport if tables.is_wide() => (x..end).for_each(|i| row[i] = widen_abgr(map.entries[(word_at(i) & 0xff) as usize])),
                 Window::Textport => (x..end).for_each(|i| row[i] = map.entries[(word_at(i) & 0xff) as usize]),
                 Window::Index8 { base } => {
                     let t = tables.index8(base);
@@ -231,7 +268,7 @@ fn compose_part(store: &PixelStore, word: usize, map: &ColourMap, tables: &Baked
                         row[i] = tables.direct(shown.as_ref().map_or(0, |c| unsafe { c.load(src + i) }));
                     })
                 }
-                Window::Cleared | Window::Unsupported(_) | Window::Layer { .. } => row[x..end].fill(0xff00_0000),
+                Window::Cleared | Window::Unsupported(_) | Window::Layer { .. } => row[x..end].fill(tables.black()),
             }
             x = end;
         }
@@ -362,6 +399,108 @@ impl Compositor {
         screen.width = width;
         screen.height = height;
     }
+}
+
+pub(crate) struct HeadScanout {
+    pub store: Arc<PixelStore>,
+    pub map: Arc<Mutex<ColourMap>>,
+    pub tables: Arc<Mutex<Tables>>,
+    pub channel: usize,
+    pub picture: Picture,
+    pub is_gvo: bool,
+    pub gvo_mode: u32,
+}
+
+/// Compose one output head into `out` (`stride` pixels per row) in `format`.
+/// Returns `None` if the frame is empty or does not fit in `out`.
+pub(crate) fn compose_head_into(
+    h: &HeadScanout,
+    word: usize,
+    format: ScanoutFormat,
+    out: &mut [u32],
+    stride: usize,
+) -> Option<(usize, usize)> {
+    let store = &*h.store;
+    let map = h.map.lock().clone();
+    let area = (store.width() as usize, store.height() as usize);
+    let (w, height) = match h.picture {
+        Picture::Whole => area,
+        Picture::Part(p) => (p.w, p.h),
+        Picture::Black(w, height) => (w, height),
+    };
+    if w == 0 || height == 0 || stride < w || out.len() < stride * (height - 1) + w {
+        return None;
+    }
+    match format {
+        ScanoutFormat::Abgr8888 => {
+            let tables = h.tables.lock().snapshot();
+            match h.picture {
+                Picture::Whole => compose(store, word, &map, &tables, out, stride),
+                Picture::Part(p) if p.x + p.w <= area.0 && p.y + p.h <= area.1 => {
+                    compose_part(store, word, &map, &tables, p, out, stride);
+                    tables.draw_dac_cursor(h.channel, out, stride, p.w, p.h);
+                }
+                Picture::Part(_) | Picture::Black(_, _) => {
+                    for y in 0..height {
+                        out[y * stride..y * stride + w].fill(0xff00_0000);
+                    }
+                }
+            }
+        }
+        ScanoutFormat::X2b10g10r10 if h.is_gvo => {
+            let tables = h.tables.lock().baked_wide();
+            match h.picture {
+                Picture::Whole => compose(store, word, &map, &tables, out, stride),
+                Picture::Part(p) if p.x + p.w <= area.0 && p.y + p.h <= area.1 => {
+                    compose_part(store, word, &map, &tables, p, out, stride);
+                }
+                Picture::Part(_) | Picture::Black(_, _) => {
+                    for y in 0..height {
+                        out[y * stride..y * stride + w].fill(0);
+                    }
+                    return Some((w, height));
+                }
+            }
+            if h.gvo_mode != 2 && h.gvo_mode != 1 {
+                for y in 0..height {
+                    for px in &mut out[y * stride..y * stride + w] {
+                        let p = *px;
+                        *px = gvo_low_bits((p >> 20) & 0x3ff, h.gvo_mode) << 20
+                            | gvo_low_bits((p >> 10) & 0x3ff, h.gvo_mode) << 10
+                            | gvo_low_bits(p & 0x3ff, h.gvo_mode);
+                    }
+                }
+            }
+        }
+        ScanoutFormat::X2b10g10r10 => {
+            // Monitor channels carry 8 bits to the DAC; widen by repeating the top two bits, then draw the 10-bit DAC cursor.
+            let tables = h.tables.lock().snapshot();
+            let draw_cursor = match h.picture {
+                Picture::Whole => {
+                    compose(store, word, &map, &tables, out, stride);
+                    !tables.is_blank() && !tables.is_default()
+                }
+                Picture::Part(p) if p.x + p.w <= area.0 && p.y + p.h <= area.1 => {
+                    compose_part(store, word, &map, &tables, p, out, stride);
+                    true
+                }
+                Picture::Part(_) | Picture::Black(_, _) => {
+                    for y in 0..height {
+                        out[y * stride..y * stride + w].fill(0);
+                    }
+                    return Some((w, height));
+                }
+            };
+            for y in 0..height {
+                out[y * stride..y * stride + w].iter_mut().for_each(|p| *p = widen_abgr(*p));
+            }
+            if draw_cursor {
+                let ch = if matches!(h.picture, Picture::Whole) { 0 } else { h.channel };
+                tables.draw_dac_cursor_wide(ch, out, stride, w, height);
+            }
+        }
+    }
+    Some((w, height))
 }
 
 /// The monitor's pixel reads, `hash`, `pix` and `shot`: they read the store and
@@ -708,5 +847,22 @@ mod tests {
         compose(&s, 1, &m, &Tables::default().snapshot(), &mut a, 3);
         compose_default(&s, 1, &m, &mut b, 3);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn wide_tables_and_low_bits_keep_ten_gamma_bits() {
+        let mut t = Tables::default();
+        t.load_colours(0, &[0x155 << 20 | 0x2aa << 10 | 0x3ff]);
+        let wide = t.baked_wide();
+        assert!(wide.is_wide() && !t.snapshot().is_wide());
+        assert_eq!(wide.colour(0), 0x3ff << 20 | 0x2aa << 10 | 0x155);
+        assert_eq!(wide.direct(0x00_ff_80_01), 4 << 20 | 0x202 << 10 | 0x3ff);
+        t.load_gamma(0, &[0xabd; 4096]);
+        t.load_gamma(0x1000, &(0..4096).collect::<Vec<u32>>());
+        t.load_gamma(0x2000, &[0; 4096]);
+        t.load_colours(0, &[0x3ff << 20 | 0x3ff << 10 | 0x3ff]);
+        assert_eq!(t.snapshot().colour(0), 0xff00_ffab);
+        assert_eq!(t.baked_wide().colour(0), 0x3ff << 10 | 0x2af);
+        assert_eq!([0, 1, 2, 3].map(|m| gvo_low_bits(0x2a5, m)), [0x2a4, 0x2a5, 0x2a5, 0x2a6]);
     }
 }
