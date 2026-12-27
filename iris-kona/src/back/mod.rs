@@ -459,6 +459,32 @@ impl KonaBackend {
         self.option_board.is_some()
     }
 
+    /// Guest-selected GVO output depth from display-bus register `0xc006` bits 10:9.
+    pub fn gvo_format(&self) -> display::ScanoutFormat {
+        let has_gvo = self.cfg.display().option_board.is_some_and(|o| o.mask == OPTION_GVO);
+        if has_gvo && matches!((self.bus.read(0xc006) >> 9) & 3, 1 | 2) {
+            display::ScanoutFormat::X2b10g10r10
+        } else {
+            display::ScanoutFormat::Abgr8888
+        }
+    }
+
+    pub(crate) fn scanout_head(&self, head: usize) -> Option<display::HeadScanout> {
+        let (_, picture) = self.outputs.get(head)?;
+        let is_gvo = self.cfg.display().option_board.is_some_and(|o| o.mask == OPTION_GVO)
+            && head >= self.cfg.display().channels as usize;
+        let gvo_mode = if is_gvo { (self.bus.read(0xc006) >> 9) & 3 } else { 0 };
+        Some(display::HeadScanout {
+            store: self.shown.get(),
+            map: self.map.clone(),
+            tables: self.tables.clone(),
+            channel: head,
+            picture: *picture.lock(),
+            is_gvo,
+            gvo_mode,
+        })
+    }
+
     /// A word on the display bus, from either of the host's ways to it.
     fn bus_write(&mut self, address: u32, value: u32) {
         self.bus.write(address, value);

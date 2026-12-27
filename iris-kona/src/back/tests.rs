@@ -3076,6 +3076,95 @@ fn a_gvo_board_loads_its_own_snapshot() {
     assert!(b.snapshot_parts().unwrap().1 == parts);
 }
 
+fn gvo_board_small() -> Arc<Kona> {
+    let host = TestHost::new();
+    let mut cfg = KonaConfig::default().with_display(Some(crate::KonaDisplay::Dg5_2Gvo)).unwrap().with_heads(Some(3)).unwrap();
+    cfg.managed = (8, 4);
+    Kona::new(cfg, host.clone(), host, crate::tests::test_status(), None).unwrap()
+}
+
+#[test]
+fn scanout_as_abgr8888_matches_standard_scanout_byte_for_byte() {
+    let kona = gvo_board_small();
+    kona.with_backend(|b| {
+        let mut t = b.tables.lock();
+        t.load_gamma(0, &[0xabd; 4096]);
+        t.load_gamma(0x1000, &[0x654; 4096]);
+        t.load_gamma(0x2000, &[0x321; 4096]);
+        t.load_colours(0, &[0x3ff << 20 | 0x200 << 10 | 0x100]);
+        t.load_did(1, 0x000 << 7 | 7 << 3);
+        t.load_mode(2, 4);
+        b.store.write(0, 0, textport::COLOUR_WORD, 0);
+        b.store.write(0, 0, store::DID_PLANE, 1 << 2);
+        b.store.write(1, 0, textport::COLOUR_WORD, 0x00_ff_80_40);
+        b.store.write(1, 0, store::DID_PLANE, 2 << 2);
+    });
+    let expected = kona.shared.pixels.frame();
+    let mut actual = vec![0u32; 8 * 4];
+    assert_eq!(kona.scanout_as(0, crate::ScanoutFormat::Abgr8888, &mut actual, 8), Some((8, 4)));
+    assert_eq!(actual, expected);
+    assert_eq!(kona.scanout_as(9, crate::ScanoutFormat::Abgr8888, &mut actual, 8), None);
+}
+
+#[test]
+fn gvo_scanout_abgr8888_reads_0xc006_and_matches_8bit() {
+    let kona = gvo_board_small();
+    assert_eq!(kona.gvo_format(), crate::ScanoutFormat::Abgr8888);
+    kona.with_backend(|b| b.bus_write(0xc006, 0x084));
+    assert_eq!(kona.gvo_format(), crate::ScanoutFormat::Abgr8888);
+    kona.with_backend(|b| b.bus_write(0xc006, 0x684));
+    assert_eq!(kona.gvo_format(), crate::ScanoutFormat::Abgr8888);
+    assert_eq!(board().1.gvo_format(), crate::ScanoutFormat::Abgr8888, "non-GVO board stays 8-bit");
+
+    kona.with_backend(|b| {
+        let mut t = b.tables.lock();
+        t.load_gamma(0, &[0xabd; 4096]);
+        t.load_gamma(0x1000, &[0x000; 4096]);
+        t.load_gamma(0x2000, &[0x000; 4096]);
+        t.load_mode(1, 4);
+        b.store.write(0, 3, textport::COLOUR_WORD, 0x00_ff_00_00);
+        b.store.write(0, 3, store::DID_PLANE, 1 << 2);
+    });
+    let mut out = vec![0u32; 8 * 4];
+    assert_eq!(kona.scanout_as(2, crate::ScanoutFormat::Abgr8888, &mut out, 8), Some((8, 4)));
+    assert_eq!(out[0], 0xff00_00ab);
+}
+
+#[test]
+fn gvo_scanout_x2b10g10r10_reads_0xc006_and_keeps_ten_bits() {
+    let kona = gvo_board_small();
+    kona.with_backend(|b| {
+        let mut t = b.tables.lock();
+        t.load_gamma(0, &[0xabd; 4096]);
+        t.load_gamma(0x1000, &[0x000; 4096]);
+        t.load_gamma(0x2000, &[0x000; 4096]);
+        t.load_mode(1, 4);
+        b.store.write(0, 3, textport::COLOUR_WORD, 0x00_ff_00_00);
+        b.store.write(0, 3, store::DID_PLANE, 1 << 2);
+    });
+
+    // Mode 2 (0x484): true 10 bits of gamma RAM (0xabd >> 2 == 0x2af).
+    kona.with_backend(|b| b.bus_write(0xc006, 0x484));
+    assert_eq!(kona.gvo_format(), crate::ScanoutFormat::X2b10g10r10);
+    let mut out = vec![0u32; 8 * 4];
+    assert_eq!(kona.scanout_as(2, crate::ScanoutFormat::X2b10g10r10, &mut out, 8), Some((8, 4)));
+    assert_eq!(out[0], 0x2af);
+
+    // Mode 0 (0x084): low two bits cleared (0x2af & !3 == 0x2ac).
+    kona.with_backend(|b| b.bus_write(0xc006, 0x084));
+    assert_eq!(kona.scanout_as(2, crate::ScanoutFormat::X2b10g10r10, &mut out, 8), Some((8, 4)));
+    assert_eq!(out[0], 0x2ac);
+
+    // Mode 3 (0x684): low two bits repeat top two bits (0x2ac | (0x2af >> 8) == 0x2ae).
+    kona.with_backend(|b| b.bus_write(0xc006, 0x684));
+    assert_eq!(kona.scanout_as(2, crate::ScanoutFormat::X2b10g10r10, &mut out, 8), Some((8, 4)));
+    assert_eq!(out[0], 0x2ae);
+
+    // Monitor head (head 0) widens its 8-bit 0xab by repeating top two bits -> 0x2ae.
+    assert_eq!(kona.scanout_as(0, crate::ScanoutFormat::X2b10g10r10, &mut out, 8), Some((8, 4)));
+    assert_eq!(out[0], (0xab << 2) | (0xab >> 6));
+}
+
 /// The set-ups are saved with each context.
 #[test]
 fn the_histogram_set_ups_are_saved() {

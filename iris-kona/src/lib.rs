@@ -101,6 +101,7 @@ mod tests;
 
 // What a machine needs: the board, its configuration and the flash's size.
 pub use back::display::bus::OptionBoard;
+pub use back::display::ScanoutFormat;
 pub use flash::{flash_file, FLASH_SIZE};
 pub use ident::{DisplayBoard as KonaDisplay, Host as KonaHost, KonaConfig, Product as KonaProduct};
 use back::KonaBackend;
@@ -597,6 +598,18 @@ impl Kona {
     /// The windows the pipe shows the guest, one a video output, for the machine's displays.
     pub fn displays(&self) -> &[Arc<dyn crate::gfx_display::GfxDisplay>] {
         &self.shared.displays
+    }
+
+    /// Guest-selected GVO output depth from `0xc006` bits 10:9 (`X2b10g10r10` when true 10-bit is selected).
+    pub fn gvo_format(&self) -> ScanoutFormat {
+        self.shared.pipe.lock().backend.gvo_format()
+    }
+
+    /// Compose `head`'s current frame into `out` (`stride` pixels per row) in `format`.
+    /// `Abgr8888` matches the standard 8-bit scan-out; `X2b10g10r10` gives 10-bit GVO output and 10-bit DAC cursor.
+    pub fn scanout_as(&self, head: usize, format: ScanoutFormat, out: &mut [u32], stride: usize) -> Option<(usize, usize)> {
+        let hs = self.shared.pipe.lock().backend.scanout_head(head)?;
+        back::display::compose_head_into(&hs, back::textport::COLOUR_WORD, format, out, stride)
     }
 
     /// The widget the pipe's DMA requests go to: bits 25:22 of the widget
