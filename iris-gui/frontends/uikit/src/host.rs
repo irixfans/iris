@@ -74,11 +74,11 @@ pub fn entered_background() {
     crate::app::dispatch(AppAction::Session(SessionAction::Suspend(SUSPENDED.to_string())));
 }
 
-/// A tick: let the background time go once the machine has stopped.
-pub fn tick(running: bool) {
+/// A tick: let the background time go once the suspend is over.
+pub fn tick(suspending: bool) {
     let task = TASK.with(|t| t.get());
     // SAFETY: UIKit's constant.
-    if task != 0 && task != unsafe { UIBackgroundTaskInvalid } && !running {
+    if task != 0 && task != unsafe { UIBackgroundTaskInvalid } && !suspending {
         TASK.with(|t| t.set(0));
         UIApplication::sharedApplication(crate::ui::mtm()).endBackgroundTask(task);
     }
@@ -93,7 +93,7 @@ pub fn entering_foreground() {
         return;
     }
     // Not one whose state could not be saved, or was used or discarded since.
-    if !crate::app::with_app(|app| app.is_suspended(name.trim())).unwrap_or(false) {
+    if !crate::app::with_app(|app| app.can_resume(name.trim())).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);
         return;
     }

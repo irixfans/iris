@@ -156,6 +156,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   leaves the machine up.
 - Rolling back or committing a disk's changes is refused while another iris has the disk open.
 - iris-gui: converting a CHD disk is refused while another iris has it open.
+- iPad and Android: a machine whose state cannot be saved when the app leaves the screen keeps running, and the reason is
+  shown. It was stopped and the session lost.
 - A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
   Resume); it used to start cold, with its disks as after a power cut. The guest is kept still from the save to the stop:
   it could run on for a moment and write to a disk the saved state then no longer matched. A resumed state is deleted,
@@ -240,6 +242,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 - O2 textured drawing is faster in the interpreter (the path taken with the JIT off) and the raster thread no
   longer spins for cores its workers need: texture wrapping, fetching and coordinate division do less per texel.
   O2.
+- Newport: a machine stopped twice and then started again no longer comes up with a frozen screen that also hangs
+  the next stop. Indy and Indigo2.
 - Graphics producer threads on Newport and InfiniteReality park instead of spinning while their workers catch
   up, which matters most on 2-core machines. Indy, Indigo2 and the Onyx2.
 - VPro screen clears store whole tile rows at once instead of a pixel at a time (about twice the clear rate on a
