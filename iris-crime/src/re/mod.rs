@@ -24,6 +24,7 @@ use crate::traits::{BusDevice, BusRead32, BusRead64, Saveable, BUS_BUSY, BUS_OK}
 
 mod bins;
 mod block;
+mod intr;
 mod state;
 mod jit;
 mod line;
@@ -45,7 +46,7 @@ use tiles::*;
 use bins::*;
 use block::*;
 use line::*;
-use tri::{cmp_fn, div_floor, gl_fixed, Edges, Plane, TriFrag, ZBUF};
+use tri::{cmp_fn, depth_word, div_floor, gl_fixed, Edges, Plane, TriFrag, ZsTest, ZBUF};
 use texture::tex_coord;
 
 /// A GL vertex coordinate: 13.6 fixed point in the low 23 bits (CRIME 1.5
@@ -248,6 +249,8 @@ pub struct CrimeRe {
     /// Versions started, for `re status`.
     state_versions: std::sync::atomic::AtomicU64,
     state_dirty: std::sync::atomic::AtomicBool,
+    /// The primitive kinds `note_unimplemented` has seen under this state.
+    noted_kinds: std::sync::atomic::AtomicU32,
     /// Memory, through the ppmem window: the engine draws without the
     /// memory's lock, as the CPU reads and writes it. Only the engine's
     /// thread takes this.
@@ -289,6 +292,7 @@ pub struct CrimeRe {
     /// finds the buffer full, and a register read while the engine is busy,
     /// report `BUS_BUSY`: the CPU retries them, taking interrupts meanwhile.
     ib: Box<IntfBuf>,
+    intr: intr::Conditions,
     /// The engine is carrying out a write it has taken from `ib`.
     busy: std::sync::atomic::AtomicBool,
     /// The last status read found the engine busy, and the CPU has written
@@ -326,10 +330,12 @@ impl CrimeRe {
             states: RasterCell::new(state::StateRing::new()),
             state_versions: std::sync::atomic::AtomicU64::new(0),
             state_dirty: std::sync::atomic::AtomicBool::new(true),
+            noted_kinds: Default::default(),
             // Built in place: by way of the stack, a debug build's 1 MB
             // ring overflows a 2 MB test thread.
             // SAFETY: a zeroed GFifo is what `GFifo::new` returns.
             ib: unsafe { Box::<IntfBuf>::new_zeroed().assume_init() },
+            intr: Default::default(),
             busy: std::sync::atomic::AtomicBool::new(false),
             polled_busy: std::sync::atomic::AtomicBool::new(false),
             transfers_queued: std::sync::atomic::AtomicU64::new(0),
@@ -448,6 +454,7 @@ impl CrimeRe {
         let backoff = crossbeam_utils::Backoff::new();
         let mut busy = false;
         let mut idle_since = None;
+        let mut taken = 0u32;
         loop {
             let Some((a, val)) = self.ib.peek() else {
                 self.ib.flush_head();
@@ -461,6 +468,9 @@ impl CrimeRe {
                     busy = false;
                     self.busy.store(false, Release);
                     crate::pf_level!(self.pf_busy, crate::perfetto::events::RE_BUSY, false);
+                    // The report's loads must not pass the store above.
+                    std::sync::atomic::fence(SeqCst);
+                    self.report_irq();
                 }
                 // Stays set across sleeps, so an idle engine wakes only for
                 // the park backstop and goes straight back to sleep.
@@ -489,6 +499,13 @@ impl CrimeRe {
                 self.write_reg(a, val as u32);
             }
             self.ib.consume();
+            // Now and then while draining, for the empty level.
+            taken = taken.wrapping_add(1);
+            if taken % 8 == 0 {
+                // Published first, or the level would read up to 63 high.
+                self.ib.flush_head();
+                self.report_irq();
+            }
         }
     }
 
@@ -693,7 +710,12 @@ impl CrimeRe {
         if self.polled_busy.load(std::sync::atomic::Ordering::Relaxed) {
             self.polled_busy.store(false, std::sync::atomic::Ordering::Relaxed);
         }
+        if off == IB_CONTROL {
+            let word = if width == 64 { (val >> 32) as u32 } else { val as u32 };
+            self.intr.ctl.store(word, std::sync::atomic::Ordering::SeqCst);
+        }
         self.wake();
+        self.report_irq();
         BUS_OK
     }
 
@@ -769,9 +791,7 @@ impl CrimeRe {
                 RE_STATUS_IDLE
             } else {
                 self.polled_busy.store(true, std::sync::atomic::Ordering::Relaxed);
-                let n = self.ib.len();
-                let shown = if n < IB_HW_DEPTH { n } else { 1 };
-                (shown as u32) << RE_STATUS_IB_LEVEL_SHIFT
+                self.ib_level_shown() << RE_STATUS_IB_LEVEL_SHIFT
             }),
             // The spec has IntfBuf.ctl write-only, but IRIX reads it: bit 0
             // set raises the revision the kernel reports to the X server
@@ -894,6 +914,7 @@ impl crate::traits::Resettable for CrimeRe {
             return;
         }
         *self.regs.lock().unwrap() = Self::reset_regs();
+        self.reset_irq();
         self.tiles.invalidate();
         self.state_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -920,6 +941,10 @@ impl Saveable for CrimeRe {
         }
         self.tiles.invalidate();
         self.state_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ctl = self.regs.lock().unwrap()[(IB_CONTROL / 4) as usize];
+        self.intr.ctl.store(ctl, std::sync::atomic::Ordering::SeqCst);
+        self.intr.forget();
+        self.report_irq();
         Ok(())
     }
 }

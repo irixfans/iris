@@ -19,6 +19,7 @@ pub mod re_reg {
     pub const PRIMITIVE: u32 = 0x2060;
     pub const VERTEX_0: u32 = 0x2070;
     pub const VERTEX_1: u32 = 0x2074;
+    pub const VERTEX_2: u32 = 0x2078;
     pub const XFER_SRC: u32 = 0x20a0;
     /// The linear end's address steps, in bytes: from one pixel to the
     /// next, and from a row's last pixel to the next row's first.

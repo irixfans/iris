@@ -155,12 +155,13 @@ fn channel(v: i64) -> i64 {
 #[inline(always)]
 fn fog_rgb(f: i64, fogc: [i64; 4], c: [i64; 4]) -> [i64; 4] {
     let f8 = clamp(f >> 12, 0, 255);
-    [fog_ch(f8, fogc[0], c[0]), fog_ch(f8, fogc[1], c[1]), fog_ch(f8, fogc[2], c[2]), c[3]]
+    let f9 = add(f8, i64::from(f8 > 128));
+    [fog_ch(f9, fogc[0], c[0]), fog_ch(f9, fogc[1], c[1]), fog_ch(f9, fogc[2], c[2]), c[3]]
 }
 
 #[inline(always)]
-fn fog_ch(f8: i64, fc: i64, c: i64) -> i64 {
-    let q = mul(f8, sub(c, fc)).wrapping_div(255);
+fn fog_ch(f9: i64, fc: i64, c: i64) -> i64 {
+    let q = add(mul(f9, sub(c, fc)), 128) >> 8;
     clamp(add(fc, q), 0, 255)
 }
 
@@ -278,8 +279,8 @@ fn abit(a: i64) -> i64 {
 fn pack(out: OutKey, [r, g, b, a]: [i64; 4]) -> i64 {
     match out.nar {
         Nar::Byte332(_) => pack332(r, g, b),
-        Nar::Half(_) => pack1555(abit(a), ushr(r, 3), ushr(g, 3), ushr(b, 3)),
-        Nar::Word => pack_word(out, [r, g, b, a]),
+        Nar::Half(_) if out.ptype != 0 => pack1555(abit(a), ushr(r, 3), ushr(g, 3), ushr(b, 3)),
+        Nar::Word | Nar::Half(_) => pack_word(out, [r, g, b, a]),
     }
 }
 
@@ -600,6 +601,7 @@ fn tex_env(k: TexKey, envc: [i64; 4], tx: [i64; 4], f: [i64; 4]) -> [i64; 4] {
             let a = if rgba_map { rd(tx[3], 256, tr) } else { f[3] };
             if has_rgb { [rd(tx[0], 256, tr), rd(tx[1], 256, tr), rd(tx[2], 256, tr), a] } else { [f[0], f[1], f[2], a] }
         }
+        1 if !has_rgb => f,
         1 => {
             let ta = if rgba_map { tx[3] } else { D };
             let inv = sub(D, ta);
@@ -768,7 +770,7 @@ unsafe fn tri_pixel(k: TriKey, m: M, px: &Planes, carry: &mut Carry, x: i64, y: 
         }
     }
     if k.depth.is_some() || k.stencil.is_some() {
-        if !unsafe { depth_stencil(k, m, px.z, row512, col, zo) } {
+        if !unsafe { depth_stencil((k.depth, k.stencil), m, px.z, row512, col, zo) } {
             return;
         }
     }
@@ -787,6 +789,7 @@ unsafe fn tri_pixel(k: TriKey, m: M, px: &Planes, carry: &mut Carry, x: i64, y: 
         Some(cl) if k.dither => pack_at(k.out, x, y, cl, frac(k, px)),
         Some(cl) => pack(k.out, cl),
         None if !k.shaded && k.tex.is_none() => c.flat as i64,
+        None if k.out.ptype == 0 && k.tex.is_none() && !k.fog => ushr(px.shade[3], c.ci_shift as i64) & c.ci_mask as i64,
         None => pack(k.out, unsafe { tri_rgba(k, m, px, carry, cin) }),
     };
     unsafe { put(m, k.out, at, n, colour) };
@@ -838,7 +841,7 @@ fn sop(op: u8, sv: i64, sref: i64, swmask: i64) -> i64 {
 /// `E::depth_stencil`: the stencil and depth tests and writes; whether the
 /// fragment goes on.
 #[inline(always)]
-unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64) -> bool {
+unsafe fn depth_stencil((depth, stencil): (Option<(u8, bool)>, Option<[u8; 4]>), m: M, zv: i64, row512: i64, col: i64, zo: i64) -> bool {
     let s = m.s;
     let zs = clamp(zv >> 12, 0, 0xff_ffff);
     let zg = add(add(zo, row512), shl(col, 2));
@@ -848,7 +851,7 @@ unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64
     let zd = old & 0xff_ffff;
     let sref = s.sref as i64;
     let swmask = s.swmask as i64;
-    if let Some([sfunc, fail, _, _]) = k.stencil {
+    if let Some([sfunc, fail, _, _]) = stencil {
         let svmask = s.svmask as i64;
         if !cmp(sfunc, sref & svmask, sd & svmask) {
             let sn = sop(fail, sd, sref, swmask);
@@ -858,11 +861,11 @@ unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64
             return false;
         }
     }
-    let zpass = match k.depth {
+    let zpass = match depth {
         Some((f, _)) => cmp(f, zs, zd),
         None => true,
     };
-    let sn = match k.stencil {
+    let sn = match stencil {
         Some([_, _, zfail, pass]) => {
             if zpass {
                 sop(pass, sd, sref, swmask)
@@ -872,7 +875,7 @@ unsafe fn depth_stencil(k: TriKey, m: M, zv: i64, row512: i64, col: i64, zo: i64
         }
         None => sd,
     };
-    let z = match k.depth {
+    let z = match depth {
         Some((_, true)) if zpass => zs,
         _ => zd,
     };
@@ -910,6 +913,9 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
         } else {
             (wide4(c.cref), [8; 3])
         };
+        if k.smooth && k.out.ptype == 0 {
+            cl = [ushr(at(&c.shade[3], d), c.ci_shift as i64) & c.ci_mask as i64, 0, 0, 0];
+        }
         if let Some(t) = k.tex {
             // `LineFrag::texel`: nothing where q's divider value is 0.
             let qv = at(&c.qp, d);
@@ -930,6 +936,12 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
                 fr = [0; 3];
             }
         }
+        if k.fog {
+            cl = fog_rgb(at(&c.fogp, d), wide4(s.fogc), cl);
+            if k.smooth {
+                fr = [0; 3];
+            }
+        }
         if k.aa {
             // The coverage, scaled by the end coverage at either end.
             // SAFETY: the coverage array has a byte for each of the 64 pixels.
@@ -942,17 +954,15 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
             cl[3] = ushr(mul(udiv(mul(cl[3], cv), 255), endc), 6);
         }
         // `LineFrag::plot`.
-        if let Some((zf, zw)) = k.depth {
-            let zs = clamp(at(&c.zp, d) >> 12, 0, 0xff_ffff);
-            let zg = add(add(zo, shl(row, 9)), shl(col, 2));
-            // SAFETY (loads and stores): the block's depth word.
-            let old = unsafe { m.load_px(zg, 4) };
-            let zd = old & 0xff_ffff;
-            if !cmp(zf, zs, zd) {
+        if let Some(f) = k.atest {
+            if !cmp(f, cl[3], s.aref as i64) {
                 continue;
             }
-            if zw && zs != zd {
-                unsafe { m.store_px(zg, 4, (old & 0xff00_0000) | zs) };
+        }
+        if k.depth.is_some() || k.stencil.is_some() {
+            // SAFETY: the block's depth word.
+            if !unsafe { depth_stencil((k.depth, k.stencil), m, at(&c.zp, d), shl(row, 9), col, zo) } {
+                continue;
             }
         }
         let (pa, n) = pixel_at_rc(k.out, co, shl(row, 9), col);
@@ -967,7 +977,7 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
                 };
                 if k.dither { pack_at(k.out, x, y, cl, fr) } else { pack332(cl[0], cl[1], cl[2]) }
             }
-            Nar::Half(_) => {
+            Nar::Half(_) if k.out.ptype != 0 => {
                 let dw = unsafe { m.load_px(pa, 2) };
                 let cl = match k.blend {
                     Some(f) => blend(f, bconst(), cl, unpack(k.out, dw)),
@@ -981,7 +991,7 @@ pub(super) unsafe fn line(k: LineKey, s: &SCtx, c: &Ctx, base: *mut u8, co: i64,
                 };
                 (dw & 0x8000) | pack1555(0, five[0], five[1], five[2])
             }
-            Nar::Word => {
+            Nar::Word | Nar::Half(_) => {
                 let rgb = match k.blend {
                     Some(f) => {
                         let mut dc = unpack(k.out, unsafe { m.load_px(pa, 4) });

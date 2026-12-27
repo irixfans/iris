@@ -347,6 +347,14 @@ impl CrimeRe {
     pub(super) fn convert(v: u32, from_mode: u32, to_mode: u32, bd: u32) -> u32 {
         let (from, to) = ((from_mode >> 4) & 0xf, (to_mode >> 4) & 0xf);
         let (nf, nt) = (Self::narrow_of(from_mode), Self::narrow_of(to_mode));
+        // An index moves as it is, out of its half of a shared word.
+        if from == 0 && to == 0 {
+            return match nf {
+                Narrow::Half(0) => v >> 16,
+                Narrow::Half(_) => v & 0xffff,
+                _ => v,
+            };
+        }
         if (from == to && nf == nt) || (bd != 4 && nf == Narrow::Word && nt == Narrow::Word) {
             return v;
         }
@@ -368,12 +376,108 @@ impl CrimeRe {
         }
     }
 
+    /// Log, once each, the draw states no stage implements and count their
+    /// render states. Our choice, not hardware: the drawing is unchanged.
+    fn note_unimplemented(&self, r: &[u32]) {
+        let g = |off: u32| r[(off / 4) as usize];
+        let (dm, dmode) = (g(DRAWMODE), g(BUFMODE_DST));
+        let kind = (g(PRIMITIVE) >> 24) & 3;
+        let gl = dm & draw::GL != 0;
+        if !gl {
+            if dm & (draw::DEPTH_TEST | draw::STENCIL_TEST) != 0 {
+                self.note(format_args!("depth or stencil test on a 2D command"));
+            }
+            if dm & (draw::TEXTURE | draw::ALPHA_TEST) != 0 {
+                self.note(format_args!("texture or alpha test on a 2D command"));
+            }
+        }
+        if dm & draw::FOG != 0 {
+            if !gl {
+                self.note(format_args!("fog on a 2D command"));
+            } else if (dmode >> 4) & 0xf == 0 {
+                self.note(format_args!("fog on a colour index buffer"));
+            }
+        }
+        if !gl && kind == 2 && dm & (draw::LINE_STIPPLE | draw::POLY_STIPPLE) != 0 {
+            self.note(format_args!("stipple on a 2D triangle (drawn solid)"));
+        }
+        if dm & (1 << 13) != 0 {
+            self.note(format_args!("draw mode coverage bit 13"));
+        }
+        if gl && kind == 1 && dm & draw::ANTIALIAS_LINE != 0 && dm & draw::LINE_STIPPLE != 0 {
+            self.note(format_args!("stipple on an antialiased line"));
+        }
+        let tests = draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::BLEND | draw::TEXTURE | draw::FOG;
+        if gl && kind != 1 && kind != 2 && dm & draw::POLY_STIPPLE != 0 && dm & draw::OPAQUE_STIPPLE != 0 && dm & tests != 0 {
+            self.note(format_args!("opaque polygon stipple with fragment tests"));
+        }
+        if gl && dm & draw::PIXEL_XFER != 0 && dm & draw::POLY_STIPPLE != 0 && dm & draw::OPAQUE_STIPPLE != 0 {
+            self.note(format_args!("opaque polygon stipple on a pixel transfer"));
+        }
+        if dm & draw::DEPTH_TEST != 0 && g(DEPTH_FUNC) & (1 << 24) != 0 {
+            self.note(format_args!("depth func tag clear (bit 24)"));
+        }
+        if dm & draw::STENCIL_TEST != 0 {
+            let smode = g(STENCIL_MODE);
+            for op in [(smode >> 8) & 15, (smode >> 4) & 15, smode & 15] {
+                if op > 5 {
+                    self.note(format_args!("stencil op {op} (taken as KEEP)"));
+                }
+            }
+            if smode & (1 << 15) != 0 {
+                self.note(format_args!("stencil compare code past 7"));
+            }
+        }
+        let alpha = (g(ALPHA_TEST) >> 8) & 15;
+        if dm & draw::ALPHA_TEST != 0 && alpha > 7 {
+            self.note(format_args!("alpha test code {alpha}"));
+        }
+        if dm & draw::LOGIC_OP != 0 && g(LOGIC_OP) > 15 {
+            self.note(format_args!("logic op code past 15"));
+        }
+        if dm & draw::BLEND != 0 {
+            let f = g(BLEND_FUNC);
+            let (op, src, dst) = ((f >> 8) & 15, (f >> 4) & 15, f & 15);
+            if op > 4 {
+                self.note(format_args!("blend op {op}"));
+            }
+            // MIN and MAX take no factors.
+            let factors = !matches!(op, 1 | 2);
+            if factors && src > 12 {
+                self.note(format_args!("blend source factor {src}"));
+            }
+            if factors && dst > 11 {
+                self.note(format_args!("blend destination factor {dst}"));
+            }
+        }
+        if dm & draw::TEXTURE != 0 && gl {
+            let mode = g(TEX_MODE);
+            let (typ, depth) = ((mode >> 20) & 15, (mode >> 18) & 3);
+            if !Texture::supported(typ, depth) {
+                self.note(format_args!("texture kind {typ} depth {depth} (drawn untextured)"));
+            }
+            // Clamp to border, which nothing shipped asks for.
+            if (mode >> 4) & 3 == 3 || (mode >> 2) & 3 == 3 {
+                self.note(format_args!("texture wrap code 3 (clamped to edge)"));
+            }
+        }
+    }
+
     pub(super) fn pixel_pipe(&self) {
         crate::pf_scope!(crate::perfetto::events::RE_PRIM, self.drawn.load(std::sync::atomic::Ordering::Relaxed));
         self.drawn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let r = self.regs.lock().unwrap();
         let g = |off: u32| r[(off / 4) as usize];
         let (dm, prim) = (g(DRAWMODE), g(PRIMITIVE));
+        // A standing state must not cost a lock a primitive: look again only
+        // for a new render state, or a kind it has not drawn yet.
+        let dirty = self.state_dirty.load(std::sync::atomic::Ordering::Relaxed);
+        let seen = if dirty { 0 } else { self.noted_kinds.load(std::sync::atomic::Ordering::Relaxed) };
+        let kind = 1 << ((prim >> 24) & 3);
+        if seen & kind == 0 {
+            self.note_unimplemented(&r);
+            self.noted_kinds.store(seen | kind, std::sync::atomic::Ordering::Relaxed);
+        }
         // A transfer to or from a linear buffer reads the linear TLB and the
         // transfer registers: it runs on the registers themselves.
         if dm & draw::PIXEL_XFER != 0 && (prim >> 24) & 3 == 3 {
@@ -457,6 +561,22 @@ impl CrimeRe {
         // segment of a strip carries on from there.
         if let Some(mode) = stipple.get() {
             self.regs.lock().unwrap()[(STIPPLE_MODE / 4) as usize] = mode;
+        }
+    }
+
+    /// A tiled copy's source pixel, converted unless the write stage wants it raw.
+    #[inline(always)]
+    fn copy_get<R: RegFile + ?Sized>(r: &R, mem: &RamWindow, src: Buf, (x, y): (u32, u32), convert: Option<(u32, u32, u32)>) -> u32 {
+        let v = Self::locate(r, mem, src, x, y).map(|o| Self::get_px(mem, o, src.bd)).unwrap_or(0);
+        convert.map_or(v, |(sm, dm, bd)| Self::convert(v, sm, dm, bd))
+    }
+
+    /// A tiled copy's write with no fragment stage.
+    #[inline(always)]
+    fn copy_put<R: RegFile + ?Sized>(r: &R, mem: &mut RamWindow, dst: Buf, (x, y): (u32, u32), v: u32, blend: bool, dmode: u32) {
+        if let Some(o) = Self::locate(r, mem, dst, x, y) {
+            let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
+            Self::put_px(r, mem, o, dmode, dst.bd, v);
         }
     }
 
@@ -562,6 +682,15 @@ impl CrimeRe {
         let clip = Clip::new(r, mem);
         let paint = PaintFrag::new(r, dst);
 
+        // GL points and rectangles with fragment work are flat triangle fragments;
+        // an opaque polygon stipple needs the plain fill's two colours.
+        let two_colour = dm & draw::POLY_STIPPLE != 0 && dm & draw::OPAQUE_STIPPLE != 0;
+        let stages = draw::DEPTH_TEST | draw::STENCIL_TEST | draw::ALPHA_TEST | draw::BLEND | draw::TEXTURE | draw::FOG;
+        // A textured or fogged point is one fragment at its starts
+        // (inferred): the line kernel would read slopes the library leaves stale.
+        let flat_point = (prim >> 24) & 3 == 0 && dm & (draw::TEXTURE | draw::FOG) != 0;
+        let fragments = dm & draw::GL != 0 && dm & stages != 0 && !two_colour;
+
         match (prim >> 24) & 3 {
             // A shaded GL point: a line from the vertex to itself, so it
             // takes the shade colour, blending and a double-pix half as GL
@@ -572,9 +701,15 @@ impl CrimeRe {
             // redraws the copied values as points that write Z. So does a
             // blended one: antialiased points arrive as one point per pixel
             // with the coverage in FG's alpha.
-            0 if dm & draw::GL != 0 && dm & (draw::SHADE | draw::DEPTH_TEST | draw::BLEND) != 0 && (dst.bd == 4 || Self::narrow(g(BUFMODE_DST), dst.bd) != Narrow::Word) => {
+            0 if dm & draw::GL != 0 && !flat_point && dm & (draw::SHADE | draw::DEPTH_TEST | draw::BLEND) != 0 && (dst.bd == 4 || Self::narrow(g(BUFMODE_DST), dst.bd) != Narrow::Word) => {
                 let (f, acc) = Self::gl_line(r, dst, ox, oy, false, true, stipple_out, self.take_acc());
                 Some((Kernel::Line(f), Walk::Acc(acc), clip))
+            }
+            0 if fragments => {
+                let f = self.flat_frag(r, dst, x0, y0);
+                let mut acc = self.take_acc();
+                acc.add(x0, y0, 0, true);
+                Some((Kernel::Tri(f), Walk::Acc(acc), clip))
             }
             // Point.
             0 => {
@@ -621,29 +756,39 @@ impl CrimeRe {
                         // the destination does first.
                         let src_first = (sy0 + soy) & 0xfff;
                         let rev = (src_first - y0) * ddy < 0;
-                        self.banded_copy(
-                            mem,
-                            w as usize,
-                            h as usize,
-                            rev,
-                            |mem, j, i| {
-                                let (i, j) = (i as i32, j as i32);
-                                let sx = ((sx0 + i * stx + sox) & 0xfff) as u32;
-                                let sy = ((sy0 + j * sty + soy) & 0xfff) as u32;
-                                let v = Self::locate(r, mem, src, sx, sy).map(|o| Self::get_px(mem, o, src.bd)).unwrap_or(0);
-                                if blend { v } else { Self::convert(v, g(BUFMODE_SRC), g(BUFMODE_DST), src.bd.min(dst.bd)) }
-                            },
-                            |mem, j, i, v| {
-                                let (x, y) = (x0 + i as i32 * ddx, y0 + j as i32 * ddy);
+                        let frag = self.xfer_frag(r, dst, x0, y0);
+                        let raw = blend || frag.is_some();
+                        let stipple = Self::xfer_stipple(r);
+                        let from = move |i: usize, j: usize| (((sx0 + i as i32 * stx + sox) & 0xfff) as u32, ((sy0 + j as i32 * sty + soy) & 0xfff) as u32);
+                        let to = move |i: usize, j: usize| (x0 + i as i32 * ddx, y0 + j as i32 * ddy);
+                        let (sm, dm) = (g(BUFMODE_SRC), g(BUFMODE_DST));
+                        let (w, h, bd) = (w as usize, h as usize, src.bd.min(dst.bd));
+                        let conv = (!raw).then_some((sm, dm, bd));
+                        // Two loops: testing for stipple and stages per pixel slowed plain copies.
+                        if frag.is_none() && stipple.is_none() {
+                            self.banded_copy(mem, w, h, rev, |mem, j, i| Self::copy_get(r, mem, src, from(i, j), conv), |mem, j, i, v| {
+                                let (x, y) = to(i, j);
                                 if x < 0 || y < 0 || !clip.ok(mem, x, y) {
                                     return;
                                 }
-                                if let Some(o) = Self::locate(r, mem, dst, x as u32, y as u32) {
-                                    let v = if blend { Self::blend_xfer(r, v, Self::get_px(mem, o, 4)) } else { v };
-                                    Self::put_px(r, mem, o, g(BUFMODE_DST), dst.bd, v);
+                                Self::copy_put(r, mem, dst, (x as u32, y as u32), v, blend, dm);
+                            });
+                        } else {
+                            let left = x0.min(x0 + (w as i32 - 1) * ddx);
+                            self.banded_copy(mem, w, h, rev, |mem, j, i| Self::copy_get(r, mem, src, from(i, j), conv), |mem, j, i, v| {
+                                let (x, y) = to(i, j);
+                                if x < 0 || y < 0 || !clip.ok(mem, x, y) || stipple.is_some_and(|(pattern, start, len)| (pattern >> (31 - (start + (x - left) as u32) % len)) & 1 == 0) {
+                                    return;
                                 }
-                            },
-                        );
+                                if let Some(f) = &frag {
+                                    let co = Self::locate(r, mem, dst, x as u32, y as u32);
+                                    let zo = Self::locate(r, mem, ZBUF, x as u32, y as u32);
+                                    f.fragment(r, mem, x, y, co, zo, Some(Self::xfer_pixel(v, sm, dm, bd)));
+                                } else {
+                                    Self::copy_put(r, mem, dst, (x as u32, y as u32), v, blend, dm);
+                                }
+                            });
+                        }
                         return None;
                     }
                     let (dxs, dys) = (sx0 - x0, sy0 - y0);
@@ -675,16 +820,21 @@ impl CrimeRe {
                     );
                     None
                 } else {
-                    let stipple = (dm & draw::POLY_STIPPLE != 0).then_some(((smode >> 24) & 0x1f, (smode >> 16) & 0x1f, pattern));
+                    // The pattern counts from the rectangle's left end, clipped or not.
+                    let skipped = (xa as i32 - x0.min(x1)) as u32;
+                    let stipple = (dm & draw::POLY_STIPPLE != 0).then_some((((smode >> 24) & 0x1f) + skipped, (smode >> 16) & 0x1f, pattern));
                     let opaque = dm & draw::OPAQUE_STIPPLE != 0;
-                    Some((Kernel::Paint(paint), Walk::Rect { rect: (xa, ya, xb, yb), stipple, opaque }, clip))
+                    let kernel = if fragments { Kernel::Tri(self.flat_frag(r, dst, x0, y0)) } else { Kernel::Paint(paint) };
+                    Some((kernel, Walk::Rect { rect: (xa, ya, xb, yb), stipple, opaque }, clip))
                 }
             }
             // Triangles: `CrimeRe::triangle` (re/tri.rs).
-            2 => {
+            2 if dm & draw::GL != 0 => {
                 let (f, edges) = self.triangle(r, dst, ox, oy)?;
                 Some((Kernel::Tri(f), Walk::Tri(edges), clip))
             }
+            // An X triangle is filled like a rectangle.
+            2 => Some((Kernel::Paint(paint), Walk::Tri(Self::x_triangle(r, ox, oy)?), clip)),
             _ => {
                 self.note(format_args!("primitive type 3?"));
                 None
@@ -692,17 +842,13 @@ impl CrimeRe {
         }
     }
 
-    /// The fog stage (spec 7.3.7.9): `f` is the stepper's value, 9.12 in
-    /// register units (the driver loads factor x 255 x 4096). Its fraction
-    /// is dropped and the integer part f8 clamped to 0..255; each of R, G, B
-    /// becomes Fc + f8 (C - Fc) / 255, truncated, with Fc the fog colour's
-    /// byte (`Fog.color`, R high). Alpha is kept. The real O2's fogged white
-    /// ramp reads back f8 itself in every column, which a shift by 8 misses
-    /// in half of them.
+    /// The fog stage (spec 7.3.7.9): f8 is `f >> 12` clamped to 0..255, f9 adds one
+    /// above 128; R, G, B become Fc + ((f9 (C - Fc) + 128) >> 8). Alpha is kept.
     pub(super) fn fog_rgb(colour: u32, f: i64, c: [u32; 4]) -> [u32; 4] {
         let f8 = (f >> 12).clamp(0, 255);
+        let f9 = f8 + i64::from(f8 > 128);
         let fc = [colour >> 24, (colour >> 16) & 0xff, (colour >> 8) & 0xff];
-        let mix = |k: usize| (fc[k] as i64 + f8 * (c[k] as i64 - fc[k] as i64) / 255).clamp(0, 255) as u32;
+        let mix = |k: usize| (fc[k] as i64 + ((f9 * (c[k] as i64 - fc[k] as i64) + 128) >> 8)) as u32;
         [mix(0), mix(1), mix(2), c[3]]
     }
 
@@ -826,7 +972,9 @@ impl CrimeRe {
                 let c = |k: usize| if t.has_rgb() { texel(k) } else { f[k] as u32 };
                 [c(0), c(1), c(2), if rgba_map { texel(3) } else { f[3] as u32 }]
             }
-            // DECAL: the map over the fragment by the map's alpha.
+            // DECAL: the map over the fragment by its alpha. A map with no
+            // colour leaves the fragment's (crime refused-states.md, R10).
+            1 if !t.has_rgb() => f.map(|v| v as u32),
             1 => {
                 // ta in 1/(255 * 256).
                 let ta = if rgba_map { tx[3] } else { 255 * 256 };
@@ -890,8 +1038,16 @@ impl CrimeRe {
             (2, 1..=3, 1) => Narrow::Half(0),
             (4, 1, 0) => Narrow::Byte332(3),
             (1, 1, 0) => Narrow::Byte332(0),
+            // A 16-bit colour index: the high half only when double and selected.
+            (4, 0, 1) => Narrow::Half(if mode & 3 == 3 { 0 } else { 2 }),
             _ => Narrow::Word,
         }
+    }
+
+    /// A colour index's (shift, mask) on the alpha stepper: 8.12 for CI8
+    /// (pixel depth, BufMode 3:2, 8 bits), else 12.8 for CI12.
+    pub(super) fn ci_form(mode: u32) -> (u32, u32) {
+        if (mode >> 2) & 3 == 0 { (12, 0xff) } else { (8, 0xfff) }
     }
 
     /// `narrow` for BufMode's own word size (bits 9:8).

@@ -1,4 +1,4 @@
-# O2: line stipple repeats and carries on; fog mixes by /255
+# O2: line stipple repeats and carries on; fog adds one above 128
 
 Status: rule, real O2 sweep 2026-12-04.
 
@@ -13,9 +13,12 @@ Status: rule, real O2 sweep 2026-12-04.
   the line stopped, so the next segment carries on. `pixel_pipe` writes them
   back (`LineStipple`, `line_stipple_repeats_and_carries_on`).
 
-**Fog.** result = Fc + f8 (C - Fc) / 255, truncated, f8 = clamp(f >> 12,
-0, 255). The real O2's white-to-green fog ramp reads back f8 in every
-column. The earlier `>> 8` with a step past 128 was one low in half of them.
+**Fog.** f8 = clamp(f >> 12, 0, 255), f9 = f8 + (f8 > 128), result =
+Fc + ((f9 (C - Fc) + 128) >> 8): the CRIME 1.5 spec's factor of 0..256 over 256,
+rounded to nearest. The real O2's white-to-green fog ramp reads back f8 in every
+column, and this gives exactly that for every f8. A floored product does not. A
+truncated /255 without the added one fits the ramp too, so the ramp does not
+choose between them; the specification does.
 
 **Dither inputs (open).** A shaded colour now enters dithering with its
 stepped fraction (4 bits below the 8). That cut the 5,5,5 triangle's

@@ -424,6 +424,176 @@ fn a_reset_gives_up_on_an_engine_that_is_stuck() {
     assert_eq!(re.regs.lock().unwrap()[(MTE_BYTEMASK / 4) as usize], 0x1111_1111);
 }
 
+/// A condition that holds is told again after a cold reset, once the control
+/// word is rewritten, and after a snapshot is loaded.
+#[test]
+fn the_interrupt_conditions_are_told_again_after_a_reset_or_a_load() {
+    use crate::traits::{Resettable, Saveable};
+    use crate::{clock::Clock, ust::MaceUst, Crime};
+    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+    let crime = Arc::new(Crime::new(Arc::new(MaceUst::new(Clock::stepped()))));
+    re.connect_irq(crime.clone());
+    let base = 0x1500_0000u64;
+    let control = || assert_eq!(re.write32(base + IB_CONTROL as u64, 48 << 21 | 24 << 14), BUS_OK);
+    // Inputs 25 to 27: the queue drained, empty and idle.
+    let drained = |when: &str| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (crime.intstat() >> 25) & 7 != 0o5 {
+            assert!(std::time::Instant::now() < until, "{when}: {:o}", (crime.intstat() >> 25) & 7);
+            std::thread::yield_now();
+        }
+    };
+    re.start(re.clone(), |r| r);
+    control();
+    drained("at first");
+    re.reset_irq();
+    crime.power_on();
+    control();
+    assert_eq!(re.write32(base + FG as u64, 0), BUS_OK);
+    drained("after a cold reset");
+    let state = re.save_state();
+    crime.power_on();
+    re.load_state(&state).unwrap();
+    drained("after a load");
+    re.stop();
+}
+
+/// A control word still queued at a cold reset does not come back after it.
+#[test]
+fn a_cold_reset_drops_a_queued_control_write() {
+    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+    let base = 0x1500_0000u64;
+    // No engine thread yet, so the write stays in the buffer.
+    assert_eq!(re.write32(base + IB_CONTROL as u64, 48 << 21 | 24 << 14), BUS_OK);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            re.start(re.clone(), |r| r);
+        });
+        re.reset_irq();
+    });
+    re.wait_idle();
+    assert_eq!(re.regs.lock().unwrap()[(IB_CONTROL / 4) as usize], 0);
+    re.stop();
+}
+
+/// IRIX's two handlers: full moves its threshold past the level and arms
+/// empty at the waiter's target, and empty puts the full threshold back.
+#[test]
+fn the_empty_handler_restores_the_full_threshold() {
+    use crate::{clock::Clock, ust::MaceUst, Crime};
+    for (full, target) in [(20, 6), (48, 24)] {
+        let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+        let crime = Arc::new(Crime::new(Arc::new(MaceUst::new(Clock::stepped()))));
+        re.connect_irq(crime.clone());
+        let base = 0x1500_0000u64;
+        let push = |n: u32| (0..n).for_each(|_| assert_eq!(re.write32(base + FG as u64, 0), BUS_OK));
+        let control = |full: u32, empty: u32| assert_eq!(re.write32(base + IB_CONTROL as u64, full << 21 | empty << 14), BUS_OK);
+        // Inputs 25 (empty) and 26 (full).
+        let lines = || (crime.intstat() >> 25) & 3;
+        control(full, 0);
+        push(full);
+        assert_eq!(lines(), 0o2, "full {full}");
+        control(full + 2, target);
+        assert_eq!(lines(), 0, "full threshold raised, full {full}");
+        re.start(re.clone(), |r| r);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while lines() != 1 {
+            assert!(std::time::Instant::now() < until, "full {full}: lines {:o}", lines());
+            std::thread::yield_now();
+        }
+        control(full, target);
+        re.wait_idle();
+        re.stop();
+        // Nothing drains now, so each write raises the level by one.
+        push(target);
+        assert_eq!(lines(), 1, "at the target, full {full}");
+        push(1);
+        assert_eq!(lines(), 0, "past the target, full {full}");
+        push(full - target - 1);
+        assert_eq!(lines(), 0, "at the full threshold {full}");
+        push(1);
+        assert_eq!(lines(), 2, "past the full threshold {full}");
+    }
+}
+
+/// Inputs 25 (empty), 26 (full) and 27 (idle) follow the buffer, and 22 to
+/// 24 latch them: a cleared latch whose condition holds sets again.
+#[test]
+fn the_interface_buffer_raises_its_interrupts_at_the_thresholds() {
+    use crate::{clock::Clock, crime_reg, ust::MaceUst, Crime};
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = Arc::new(CrimeRe::new(ram));
+    let crime = Arc::new(Crime::new(Arc::new(MaceUst::new(Clock::stepped()))));
+    re.connect_irq(crime.clone());
+    let base = 0x1500_0000u64;
+    // Inputs 27..22 of INTSTAT.
+    let raised = || (crime.intstat() >> 22) & 0x3f;
+    let clear = || crime.write64(crime_reg::HARDINT as u64, 0);
+    let (empty, full, idle) = (0o10, 0o20, 0o40);
+    let latched = |levels: u64| levels >> 3;
+    // No engine thread yet, so each write stays in the buffer.
+    let push = |n: usize| (0..n).for_each(|_| assert_eq!(re.write32(base + FG as u64, 0), BUS_OK));
+    push(1);
+    assert_eq!(raised(), 0, "no control word yet");
+    re.write32(base + IB_CONTROL as u64, 20 << 21 | 4 << 14);
+    push(2);
+    assert_eq!(raised(), empty | latched(empty), "level 4");
+    push(1);
+    assert_eq!(raised(), latched(empty), "level 5: the latch holds");
+    clear();
+    assert_eq!(raised(), 0);
+    push(15);
+    assert_eq!(raised(), 0, "level 20");
+    push(1);
+    assert_eq!(raised(), full | latched(full), "level 21");
+    re.start(re.clone(), |r| r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let held = empty | idle;
+    while raised() & 0o70 != held {
+        assert!(std::time::Instant::now() < until, "{:o}", raised());
+        std::thread::yield_now();
+    }
+    assert_eq!(raised(), held | latched(empty | full | idle));
+    clear();
+    assert_eq!(raised(), held | latched(held));
+    re.stop();
+}
+
+/// The engine publishes what it has consumed before it reports, so the full
+/// input falls while the queue drains, not only once it is empty.
+#[test]
+fn the_full_input_falls_while_the_queue_is_still_draining() {
+    use crate::irq::InterruptController;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    struct Probe {
+        re: std::sync::Weak<CrimeRe>,
+        left: AtomicUsize,
+    }
+    impl InterruptController for Probe {
+        fn set_line(&self, line: u32, level: bool) {
+            if let (26, false, Some(re)) = (line, level, self.re.upgrade()) {
+                self.left.store(re.ib.len(), SeqCst);
+            }
+        }
+    }
+    let re = Arc::new(CrimeRe::new(Arc::new(O2Memory::single(32 << 20))));
+    let probe = Arc::new(Probe { re: Arc::downgrade(&re), left: AtomicUsize::new(usize::MAX) });
+    re.connect_irq(probe.clone());
+    let base = 0x1500_0000u64;
+    // No engine thread yet: 60 writes stay queued, past a full field of 48.
+    assert_eq!(re.write32(base + IB_CONTROL as u64, 48 << 21), BUS_OK);
+    (0..59).for_each(|_| assert_eq!(re.write32(base + FG as u64, 0), BUS_OK));
+    re.start(re.clone(), |r| r);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while probe.left.load(SeqCst) == usize::MAX {
+        assert!(std::time::Instant::now() < until, "the full input never fell");
+        std::thread::yield_now();
+    }
+    assert!(probe.left.load(SeqCst) > 0, "the full input fell only once the queue drained");
+    re.stop();
+}
+
 /// NetBSD's Render text: an 8-bit glyph mask in linear B blended onto a
 /// 32-bit RGBA window with ZERO, ONE_MINUS_SRC_ALPHA (black text), and
 /// a 32-bit coloured one with SRC_ALPHA, ONE_MINUS_SRC_ALPHA, with the
@@ -955,6 +1125,54 @@ fn an_antialiased_line_follows_the_measured_coverage() {
     assert_eq!(px(10, 4), 179 * 16 / 64);
 }
 
+/// With blending off coverage changes only alpha, so a logic op lands on
+/// every covered pixel, the faint ones too.
+#[test]
+fn an_unblended_antialiased_line_writes_every_covered_pixel() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = 0x1500_0000;
+    re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+    re.write32(base + BUFMODE_DST, 0x220);
+    re.write64(base + SCISSOR, 0x1000_1000);
+    // GL, AA line, logic op NOT destination onto black.
+    re.write32(base + DRAWMODE, 0x0040_1270);
+    re.write32(base + LOGIC_OP, 10);
+    re.write32(base + PRIMITIVE, 0x0104_0000);
+    re.write32(base + AA_COV, 0x4040);
+    let gl = |c: u32| 0x4800_0000 | c;
+    re.write32(base + AA_LINE, 0);
+    re.write64(base + TRI_V0, (gl(2 * 64) as u64) << 32 | gl(4 * 64 + 16) as u64);
+    re.write64(base + (TRI_V0 + 8) + 0x800, (gl(10 * 64) as u64) << 32 | gl(4 * 64 + 16) as u64);
+    let px = |y: usize| ram.bytes(0x0100_0000 + 512 * y + 4 * 5, 1)[0];
+    // A quarter pixel off the line: coverage 179, 70 and none.
+    assert_eq!((px(4), px(5), px(3)), (255, 255, 0));
+}
+
+/// An end halfway between two pixel centres leaves the outer pixel alone,
+/// whichever way the line runs.
+#[test]
+fn an_antialiased_line_end_on_a_half_takes_the_inner_pixel() {
+    for (from, to) in [(96, 416), (416, 96)] {
+        let ram = Arc::new(O2Memory::single(32 << 20));
+        let re = TestRe::new(ram.clone());
+        let base = 0x1500_0000;
+        re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+        re.write32(base + BUFMODE_DST, 0x220);
+        re.write64(base + SCISSOR, 0x1000_1000);
+        re.write32(base + DRAWMODE, 0x0040_1270);
+        re.write32(base + LOGIC_OP, 10);
+        re.write32(base + PRIMITIVE, 0x0104_0000);
+        re.write32(base + AA_COV, 0x4040);
+        re.write32(base + AA_LINE, 0);
+        let gl = |c: u32| 0x4800_0000 | c;
+        re.write64(base + TRI_V0, (gl(from) as u64) << 32 | gl(4 * 64) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(to) as u64) << 32 | gl(4 * 64) as u64);
+        let row: Vec<u8> = (1..8).map(|x| ram.bytes(0x0100_0000 + 512 * 4 + 4 * x, 1)[0]).collect();
+        assert_eq!(row, [0, 255, 255, 255, 255, 255, 0], "{from} to {to}");
+    }
+}
+
 /// IRIX reads IntfBuf.ctl for the chip revision it reports: bit 0 set, as
 /// on the real O2 (`IB_CONTROL` in `read_reg`).
 #[test]
@@ -1101,6 +1319,317 @@ fn stencil_ops_follow_the_driver_s_numbering() {
     re.write32(base + STENCIL_MODE, 0x04ff_0100);
     tri(8, 3);
     assert_eq!((st(2), px(2)), (0, 2));
+}
+
+/// GL lines and shaded points take the stencil and alpha tests: gl_lines
+/// drew through both.
+#[test]
+fn a_gl_line_and_a_shaded_point_take_the_stencil_and_alpha_tests() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = 0x1500_0000;
+    re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+    re.write64(base + TLB_A + 0x400, (0x8000u64 | 0x110) << 48);
+    re.write32(base + BUFMODE_DST, 0x220);
+    re.write64(base + SCISSOR, 0x1000_1000);
+    re.write32(base + STENCIL_MASK, 0xff);
+    // Stencil 1 at columns 2 to 4 of rows 1 and 2.
+    for row in [1, 2] {
+        for x in 2..5 {
+            ram.write(0x0110_0000 + row * 512 + x * 4, &[1, 0, 0, 0]);
+        }
+    }
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    let line = |y: u32, fg: u32| {
+        re.write32(base + PRIMITIVE, 0x0100_0000);
+        re.write32(base + FG, fg);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(y) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(7) as u64) << 32 | gl(y) as u64);
+    };
+    let point = |x: u32, y: u32, fg: u32| {
+        re.write32(base + PRIMITIVE, 0);
+        re.write32(base + FG, fg);
+        re.write64(base + TRI_V0 + 0x800, (gl(x) as u64) << 32 | gl(y) as u64);
+    };
+    let row = |y: usize| -> Vec<u8> { (0..8).map(|x| ram.bytes(0x0100_0000 + y * 512 + x * 4, 1)[0]).collect() };
+    let st = |x: usize, y: usize| ram.bytes(0x0110_0000 + y * 512 + x * 4, 1)[0];
+    // Stencil EQUAL 1; INCR where it passes.
+    re.write32(base + DRAWMODE, 0x0040_0171);
+    re.write32(base + STENCIL_MODE, 0x01ff_2003);
+    line(1, 0x5500_00ff);
+    assert_eq!(row(1), [0, 0, 0x55, 0x55, 0x55, 0, 0, 0]);
+    assert_eq!((st(1, 1), st(2, 1)), (0, 2));
+    // A shaded point (its colour is FG): inside the mark and outside it.
+    re.write32(base + DRAWMODE, 0x0041_0171);
+    point(2, 2, 0x6600_00ff);
+    point(6, 2, 0x6600_00ff);
+    assert_eq!(row(2), [0, 0, 0x66, 0, 0, 0, 0, 0]);
+    // Alpha GREATER 0x80, on a line and a point.
+    re.write32(base + DRAWMODE, 0x0040_0970);
+    re.write32(base + ALPHA_TEST, 0x480);
+    line(3, 0x7700_0040);
+    line(4, 0x7700_00c0);
+    assert_eq!((row(3)[1], row(4)[1]), (0, 0x77));
+    re.write32(base + DRAWMODE, 0x0041_0970);
+    point(1, 5, 0x8800_0040);
+    point(2, 5, 0x8800_00c0);
+    assert_eq!((row(5)[1], row(5)[2]), (0, 0x88));
+}
+
+/// A GL target: colour tile 0x100 through TLB A, depth and stencil tile
+/// 0x110 through TLB C, RGBA.
+fn gl_target(re: &TestRe) -> u32 {
+    let base = 0x1500_0000;
+    re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+    re.write64(base + TLB_A + 0x400, (0x8000u64 | 0x110) << 48);
+    re.write32(base + BUFMODE_DST, 0x220);
+    re.write32(base + STENCIL_MASK, 0xff);
+    base
+}
+
+/// A GL rectangle from (x0, y0) to (x1, y1), both included, in FG.
+fn gl_rect(re: &TestRe, (x0, y0): (u32, u32), (x1, y1): (u32, u32), fg: u32) {
+    let base = 0x1500_0000;
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write32(base + PRIMITIVE, 0x0302_0000);
+    re.write32(base + FG, fg);
+    re.write64(base + TRI_V0, (gl(x0) as u64) << 32 | gl(y0) as u64);
+    re.write64(base + (TRI_V0 + 8) + 0x800, (gl(x1) as u64) << 32 | gl(y1) as u64);
+}
+
+/// A 16-bit index in a 32-bit word (BufMode 0x206/0x207, a double-buffered
+/// window) takes only its own half: a rectangle and a flat triangle.
+#[test]
+fn a_gl_index_draw_leaves_the_other_buffer_s_half_alone() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write32(base + DRAWMODE, 0x0040_0078);
+    // Row 1 of the first tile.
+    let row = 0x0100_0000 + 512;
+    for (mode, want) in [(0x207, 0x5607_a3a3u32), (0x206, 0xa3a3_5607)] {
+        re.write32(base + BUFMODE_DST, mode);
+        ram.write(row, &[0xa3; 16]);
+        gl_rect(&re, (1, 1), (2, 1), 0x1234_5607);
+        let words = |a: usize| [0, 4, 8, 12].map(|i| u32::from_be_bytes(ram.bytes(a + i, 4).try_into().unwrap()));
+        assert_eq!(words(row), [0xa3a3_a3a3, want, want, 0xa3a3_a3a3], "rectangle, {mode:#x}");
+
+        ram.write(row, &[0xa3; 16]);
+        re.write32(base + PRIMITIVE, 0x0200_0000);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(0) as u64);
+        re.write64(base + TRI_V0 + 8, (gl(16) as u64) << 32 | gl(0) as u64);
+        re.write64(base + TRI_V0 + 16, (gl(0) as u64) << 32 | gl(8) as u64);
+        re.write32(base + (FG | 0x800), 0x1234_5607);
+        assert_eq!(words(row), [want; 4], "triangle, {mode:#x}");
+    }
+}
+
+/// A copy takes its index from the source buffer's half and writes only the
+/// destination's.
+#[test]
+fn an_index_copy_moves_one_half_to_the_other() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, draw::PIXEL_XFER | 0xf << 3);
+    let row = |y: usize| 0x0100_0000 + y * 512;
+    for (src, dst, want) in [(0x207, 0x206, 0xa3a3_1111u32), (0x206, 0x207, 0x2222_a3a3)] {
+        ram.write(row(0), &0x1111_2222u32.to_be_bytes());
+        ram.write(row(1), &[0xa3; 4]);
+        re.write32(base + BUFMODE_SRC, src);
+        re.write32(base + BUFMODE_DST, dst);
+        re.write32(base + XFER_SRC, 0);
+        re.write32(base + VERTEX_0, 1);
+        re.write32(base + VERTEX_1, 1);
+        re.write32(base + (PRIMITIVE | 0x800), 0x0300_0000);
+        assert_eq!(u32::from_be_bytes(ram.bytes(row(1), 4).try_into().unwrap()), want, "{src:#x} to {dst:#x}");
+    }
+}
+
+/// Red of the first eight pixels of row `y` of `gl_target`.
+fn reds8(ram: &O2Memory, y: usize) -> Vec<u8> {
+    (0..8).map(|x| ram.bytes(0x0100_0000 + y * 512 + x * 4, 1)[0]).collect()
+}
+
+/// The library leaves the stencil test on for an antialiased line.
+#[test]
+fn an_antialiased_line_takes_the_stencil_test() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    for x in 2..5 {
+        ram.write(0x0110_0000 + 512 + x * 4, &[1, 0, 0, 0]);
+    }
+    re.write32(base + AA_COV, 0x4040);
+    // Stencil EQUAL 1, INCR.
+    re.write32(base + DRAWMODE, 0x0040_1171);
+    re.write32(base + STENCIL_MODE, 0x01ff_2003);
+    re.write32(base + PRIMITIVE, 0x0100_0000);
+    re.write32(base + FG, 0xff00_00ff);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(1) as u64);
+    re.write64(base + (TRI_V0 + 8) + 0x800, (gl(8) as u64) << 32 | gl(1) as u64);
+    let drawn: Vec<bool> = reds8(&ram, 1).iter().map(|&r| r != 0).collect();
+    assert_eq!(drawn, [false, false, true, true, true, false, false, false]);
+    assert_eq!(ram.bytes(0x0110_0000 + 512 + 8, 1), [2]);
+}
+
+/// GL rectangles take the depth, stencil, alpha and blend stages. IRIX's
+/// GL clears depth with one, and drew none of it.
+#[test]
+fn a_gl_rectangle_takes_the_fragment_tests_and_blends() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let word = |x: usize, y: usize| u32::from_be_bytes(ram.bytes(0x0110_0000 + y * 512 + x * 4, 4).try_into().unwrap());
+    for x in 0..8 {
+        ram.write(0x0110_0000 + 512 + x * 4, &(if x < 4 { 0x10u32 } else { 0xff_ffff }).to_be_bytes());
+    }
+    // Depth LESS at 0x80, written.
+    re.write32(base + DRAWMODE, 0x0040_0176);
+    re.write32(base + DEPTH_FUNC, 1 << 25);
+    re.write64(base + DEPTH_Z0, 0x80 << 12);
+    gl_rect(&re, (0, 0), (7, 3), 0x1100_00ff);
+    assert_eq!(reds8(&ram, 1), [0, 0, 0, 0, 0x11, 0x11, 0x11, 0x11]);
+    assert_eq!((word(1, 1), word(5, 1)), (0x10, 0x80));
+    // Stencil ALWAYS, REPLACE with 5.
+    re.write32(base + DRAWMODE, 0x0040_0171);
+    re.write32(base + STENCIL_MODE, 0x05ff_7002);
+    gl_rect(&re, (0, 4), (7, 4), 0x2200_00ff);
+    assert_eq!(word(3, 4) >> 24, 5);
+    // Alpha GREATER 0x80.
+    re.write32(base + DRAWMODE, 0x0040_0970);
+    re.write32(base + ALPHA_TEST, 0x480);
+    gl_rect(&re, (0, 5), (7, 5), 0x3300_0040);
+    gl_rect(&re, (0, 6), (7, 6), 0x3300_00c0);
+    assert_eq!((reds8(&ram, 5)[2], reds8(&ram, 6)[2]), (0, 0x33));
+    // Blend ONE, ONE, on a rectangle and a point.
+    re.write32(base + DRAWMODE, 0x0040_0570);
+    re.write32(base + BLEND_FUNC, 0x11);
+    gl_rect(&re, (0, 6), (7, 6), 0x1100_0000);
+    assert_eq!(reds8(&ram, 6)[2], 0x44);
+    // Points, unshaded: stencil NEVER, then the alpha test.
+    let point = |x: u32, fg: u32| {
+        let gl = |c: u32| 0x4800_0000 | (c * 64);
+        re.write32(base + PRIMITIVE, 0);
+        re.write32(base + FG, fg);
+        re.write64(base + TRI_V0 + 0x800, (gl(x) as u64) << 32 | gl(7) as u64);
+    };
+    re.write32(base + DRAWMODE, 0x0040_0171);
+    re.write32(base + STENCIL_MODE, 0x01ff_0000);
+    point(1, 0x5500_00ff);
+    re.write32(base + DRAWMODE, 0x0040_0970);
+    point(2, 0x5500_0040);
+    point(3, 0x5500_00c0);
+    assert_eq!(&reds8(&ram, 7)[1..4], &[0, 0, 0x55]);
+}
+
+/// A mipmapped RGBA8 map with red, green and blue levels, REPLACE, at its
+/// first texel, with the slopes a shrunk primitive would leave behind.
+fn levelled_map(re: &TestRe, ram: &O2Memory) {
+    let base = 0x1500_0000;
+    re.write64(base + TLB_TEX + 8 * 23, (0x8060u64 << 48) | (0x8061u64 << 32));
+    let cols: [[u8; 4]; 3] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+    for (level, (tile, off)) in [(0x60usize, 0usize), (0x61, 0x8000), (0x60, 0xc000)].into_iter().enumerate() {
+        let n = 64u32 >> level;
+        for y in 0..n {
+            for x in 0..n {
+                ram.write((tile << 16) + off + subtile_offset(x * 4, y) as usize, &cols[level]);
+            }
+        }
+    }
+    re.write32(base + TEX_MODE, 0x0129_1917);
+    re.write64(base + TEX_FORMAT, 0x0000_4466_03ff_03ff);
+    re.write64(base + TEX_SQ0, 16384 << 12);
+    re.write64(base + TEX_TQ0, 16384 << 12);
+    re.write32(base + TEX_Q0, 1 << 12);
+    re.write64(base + TEX_DSQDX, 1024 << 12);
+    re.write64(base + TEX_DTQDY, 1024 << 12);
+}
+
+/// A textured GL point shows its texel from level 0, blended or not:
+/// IRIX's GL sends a textured point of width 1 to the engine.
+#[test]
+fn a_textured_gl_point_takes_its_texel_at_level_zero() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    levelled_map(&re, &ram);
+    re.write32(base + PRIMITIVE, 0);
+    re.write32(base + FG, 0x5500_00ff);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    let point = |x: u32| re.write64(base + TRI_V0 + 0x800, (gl(x) as u64) << 32 | gl(1) as u64);
+    re.write32(base + DRAWMODE, 0x0040_8070);
+    point(1);
+    re.write32(base + DRAWMODE, 0x0040_8470);
+    re.write32(base + BLEND_FUNC, 0x10);
+    point(2);
+    assert_eq!(&ram.bytes(0x0100_0000 + 512 + 4, 3), &[255, 0, 0]);
+    assert_eq!(&ram.bytes(0x0100_0000 + 512 + 8, 3), &[255, 0, 0]);
+}
+
+/// A textured GL rectangle (a wide textured point) shows the texture.
+#[test]
+fn a_textured_gl_rectangle_shows_its_texel() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    levelled_map(&re, &ram);
+    // A wide point's rectangle has every slope written zero.
+    re.write64(base + TEX_DSQDX, 0);
+    re.write64(base + TEX_DTQDY, 0);
+    re.write32(base + DRAWMODE, 0x0040_8070);
+    gl_rect(&re, (0, 0), (7, 3), 0x5500_00ff);
+    assert_eq!(reds8(&ram, 2), [255; 8]);
+}
+
+/// GL points and rectangles are fogged by the start factor alone, whatever
+/// the slopes hold: glRect and fogged points drew unfogged.
+#[test]
+fn a_fogged_gl_point_and_rectangle_take_the_start_factor() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + FOG_COLOR, 0x1020_3000);
+    re.write32(base + FOG_FS, 128 << 12);
+    re.write32(base + FOG_DFDX, 40 << 12);
+    re.write32(base + FOG_DFDY, 40 << 12);
+    re.write32(base + DRAWMODE, 0x0040_4070);
+    gl_rect(&re, (0, 0), (7, 3), 0xc864_00ff);
+    let want = CrimeRe::fog_rgb(0x1020_3000, 128 << 12, [200, 100, 0, 255]).map(|c| c as u8);
+    for x in [0, 7] {
+        assert_eq!(&ram.bytes(0x0100_0000 + 2 * 512 + x * 4, 3), &want[..3], "x {x}");
+    }
+    re.write32(base + PRIMITIVE, 0);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write64(base + TRI_V0 + 0x800, (gl(3) as u64) << 32 | gl(5) as u64);
+    assert_eq!(&ram.bytes(0x0100_0000 + 5 * 512 + 3 * 4, 3), &want[..3]);
+}
+
+/// A fogged GL line steps its factor along the major axis, plain or
+/// antialiased.
+#[test]
+fn a_fogged_gl_line_steps_its_factor() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + FOG_FS, 32 << 12);
+    re.write32(base + FOG_DFDX, 16 << 12);
+    re.write32(base + AA_COV, 0x4040);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    for (y, dm) in [(1u32, 0x0040_4070u32), (3, 0x0040_5470)] {
+        re.write32(base + DRAWMODE, dm);
+        re.write32(base + BLEND_FUNC, 0x45);
+        re.write32(base + PRIMITIVE, 0x0100_0000);
+        re.write32(base + FG, 0xff00_00ff);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(y) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(8) as u64) << 32 | gl(y) as u64);
+    }
+    assert_eq!(reds8(&ram, 1), [32, 48, 64, 80, 96, 112, 128, 144]);
+    // Antialiased: each red scaled by the coverage over black.
+    let aa = reds8(&ram, 3);
+    assert!(aa.windows(2).all(|w| w[0] < w[1]) && aa[0] < 32, "{aa:?}");
 }
 
 /// A flat colour-index GL triangle stores FG's index as it stands, as
@@ -1430,6 +1959,144 @@ fn a_read_back_fills_the_linear_buffer_bottom_row_first() {
             assert_eq!(got(4 * j as u32 + i), px(62 + i, row), "pixel {i} of row {j} is screen ({}, {row})", 62 + i);
         }
     }
+}
+
+/// GL pixel transfers carry the draw mode: each pixel takes the alpha
+/// test and fog, copied from a tiled window or drawn from linear memory.
+#[test]
+fn gl_pixel_transfers_run_the_fragment_stages() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let buf = 0x0030_0000u32;
+    re.write64(base + TLB_LINEAR_A + 8, (1u64 << 31 | (buf >> 12) as u64) << 32);
+    // Alpha 0x40 then 0xc0, in linear memory and in row 4 of the window.
+    for (x, px) in [0xc864_0040u32, 0xc864_00c0].into_iter().enumerate() {
+        ram.write(buf as usize + 4 * x, &px.to_be_bytes());
+        ram.write(0x0100_0000 + 4 * 512 + 4 * x, &px.to_be_bytes());
+    }
+    // Alpha GREATER 0x80, and fog at factor 128.
+    re.write32(base + ALPHA_TEST, 0x480);
+    re.write32(base + FOG_COLOR, 0x1020_3000);
+    re.write32(base + FOG_FS, 128 << 12);
+    re.write32(base + DRAWMODE, draw::GL | draw::PIXEL_XFER | draw::ALPHA_TEST | draw::FOG | 0xf << 3);
+    re.write32(base + LOGIC_OP, 3);
+    let want = CrimeRe::fog_rgb(0x1020_3000, 128 << 12, [200, 100, 0, 255]).map(|c| c as u8);
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    let corners = |y: u32| {
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(y) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(1) as u64) << 32 | gl(y) as u64);
+    };
+    let row = |y: usize| [0, 1].map(|x| ram.bytes(0x0100_0000 + y * 512 + 4 * x, 3).to_vec());
+    let drawn = [vec![0; 3], want[..3].to_vec()];
+    // Copy row 4 to row 1.
+    re.write32(base + BUFMODE_SRC, 0x220);
+    re.write32(base + XFER_SRC, 4);
+    re.write32(base + XFER_STEP_X, 1);
+    re.write32(base + PRIMITIVE, 0x0302_0000);
+    corners(1);
+    assert_eq!(row(1), drawn, "tiled copy");
+    // Draw the linear pixels into row 2.
+    re.write32(base + BUFMODE_SRC, 0x1220);
+    re.write32(base + XFER_STEP_X, 4);
+    re.write32(base + XFER_STEP_ROW, 4);
+    re.write32(base + XFER_SRC, 0x2000);
+    corners(2);
+    assert_eq!(row(2), drawn, "linear source");
+}
+
+/// GL pixel transfers also take depth, stencil, texture, blending, dithering
+/// and polygon stipple, the narrow and double-buffered windows included.
+#[test]
+fn gl_pixel_transfers_take_depth_stencil_texture_blend_dither_and_stipple() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    levelled_map(&re, &ram);
+    let color = |x: usize, y: usize| 0x0100_0000 + y * 512 + 4 * x;
+    let word = |a: usize| u32::from_be_bytes(ram.bytes(a, 4).try_into().unwrap());
+    let fill = |y: usize, px: u32| (0..4).for_each(|x| ram.write(color(x, y), &px.to_be_bytes()));
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    re.write32(base + BUFMODE_SRC, 0x220);
+    re.write32(base + XFER_STEP_X, 1);
+    re.write32(base + XFER_STEP_ROW, 1);
+    re.write32(base + LOGIC_OP, 3);
+    // Copy the four pixels from (0, sy) to (0, dy), stages `dm`.
+    let copy = |dm: u32, sy: u32, dy: u32| {
+        re.write32(base + DRAWMODE, draw::GL | draw::PIXEL_XFER | 0xf << 3 | dm);
+        re.write32(base + XFER_SRC, sy);
+        re.write32(base + PRIMITIVE, 0x0302_0000);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(dy) as u64);
+        re.write64(base + (TRI_V0 + 8) + 0x800, (gl(3) as u64) << 32 | gl(dy) as u64);
+    };
+    fill(8, 0xc864_00ff);
+
+    // Depth LESS at 0x80 passes over 0xffffff only, and writes it.
+    let z = |x: usize| 0x0110_0000 + 512 + 4 * x;
+    for x in 0..4 {
+        ram.write(z(x), &(if x < 2 { 0x10u32 } else { 0xff_ffff }).to_be_bytes());
+    }
+    re.write32(base + DEPTH_FUNC, 1 << 25);
+    re.write64(base + DEPTH_Z0, 0x80 << 12);
+    copy(draw::DEPTH_TEST | draw::DEPTH_MASK, 8, 1);
+    assert_eq!(reds8(&ram, 1)[..4], [0, 0, 200, 200]);
+    assert_eq!((word(z(0)), word(z(2))), (0x10, 0x80));
+
+    // Stencil ALWAYS, REPLACE with 5.
+    re.write32(base + STENCIL_MODE, 0x05ff_7002);
+    copy(draw::STENCIL_TEST, 8, 2);
+    assert_eq!(word(0x0110_0000 + 2 * 512) >> 24, 5);
+
+    // The texel at the raster position's coordinate, red.
+    re.write64(base + TEX_DSQDX, 0);
+    re.write64(base + TEX_DTQDY, 0);
+    copy(draw::TEXTURE, 8, 3);
+    assert_eq!(reds8(&ram, 3)[..4], [255; 4]);
+
+    // Polygon stipple: every other column, tiled and linear.
+    re.write32(base + STIPPLE_MODE, 31 << 16);
+    re.write32(base + STIPPLE_PATTERN, 0xaaaa_aaaa);
+    copy(draw::POLY_STIPPLE, 8, 4);
+    assert_eq!(reds8(&ram, 4)[..4], [200, 0, 200, 0]);
+    let buf = 0x0030_0000u32;
+    re.write64(base + TLB_LINEAR_A + 8, (1u64 << 31 | (buf >> 12) as u64) << 32);
+    (0..4).for_each(|x| ram.write(buf as usize + 4 * x, &0xc864_00ffu32.to_be_bytes()));
+    re.write32(base + BUFMODE_SRC, 0x1220);
+    re.write32(base + XFER_STEP_X, 4);
+    re.write32(base + XFER_STEP_ROW, 4);
+    copy(draw::POLY_STIPPLE, 0x2000, 5);
+    assert_eq!(reds8(&ram, 5)[..4], [200, 0, 200, 0]);
+    re.write32(base + BUFMODE_SRC, 0x220);
+    re.write32(base + XFER_STEP_X, 1);
+    re.write32(base + XFER_STEP_ROW, 1);
+
+    // A double-buffered 5,5,5 destination: red is bits 14:10 of the low half.
+    re.write32(base + BUFMODE_DST, 0x226);
+    let reds5 = |y: usize| [0, 1, 2, 3].map(|x| (word(color(x, y)) >> 10) & 31);
+    fill(8, 0x2000_00ff);
+    fill(6, 4 << 10);
+    re.write32(base + BLEND_FUNC, 0x11);
+    copy(draw::BLEND, 8, 6);
+    assert_eq!(reds5(6), [8; 4], "blend");
+
+    // 84 is 10.21 5-bit steps: some of the dither cell takes 11.
+    (8..12).for_each(|y| fill(y, 0x5400_00ff));
+    copy(draw::DITHER, 8, 12);
+    copy(draw::DITHER, 9, 13);
+    copy(draw::DITHER, 10, 14);
+    copy(draw::DITHER, 11, 15);
+    let cell: Vec<u32> = (12..16).flat_map(reds5).collect();
+    assert!(cell.iter().all(|&c| c == 10 || c == 11) && cell.contains(&11), "{cell:?}");
+
+    // A pixel already 5,5,5 keeps its value.
+    fill(16, 1 << 10);
+    re.write32(base + BUFMODE_SRC, 0x226);
+    copy(draw::DITHER, 16, 17);
+    assert_eq!(reds5(17), [1; 4]);
+    // Another stage on does not change that: an alpha test that always passes.
+    re.write32(base + ALPHA_TEST, 0x700);
+    (18..22).for_each(|y| copy(draw::DITHER | draw::ALPHA_TEST, 16, y));
+    assert_eq!((18..22).flat_map(reds5).collect::<Vec<_>>(), [1; 16]);
 }
 
 /// glDrawPixels and IRIS GL's lrectwrite, the reverse of a read-back: a GL
@@ -2083,4 +2750,370 @@ fn the_level_of_detail_follows_the_real_o2() {
         assert_eq!(lod(ratio), want, "ratio {ratio}");
     }
     assert!(lod(0.5) <= 0);
+}
+
+/// Run `f` on the interpreter, then on compiled kernels.
+fn on_both_engines(mut f: impl FnMut(u32)) {
+    let was = super::jit::mode();
+    for mode in [super::jit::MODE_OFF, super::jit::MODE_SYNC] {
+        super::jit::set_mode(mode);
+        f(mode);
+    }
+    super::jit::set_mode(was);
+}
+
+/// Decal from an ALPHA map keeps the fragment's colour (a software
+/// expectation); the other one- and two-channel kinds take the RGBA rule.
+#[test]
+fn decal_from_an_alpha_map_keeps_the_fragment_colour() {
+    // (kind, texel high and low byte, expected pixel).
+    let cases: [(u32, [u8; 2], u32); 6] = [
+        (5, [0x77, 51], 0x5028_1440),
+        (6, [51, 0x99], 0x4a2a_1a40),
+        (7, [51, 0x99], 0x3333_3340),
+        (8, [255, 51], 0x7353_4340),
+        (8, [255, 0], 0x5028_1440),
+        (8, [255, 255], 0xffff_ff40),
+    ];
+    on_both_engines(|mode| {
+        for (kind, texel, want) in cases {
+            let ram = Arc::new(O2Memory::single(32 << 20));
+            let re = TestRe::new(ram.clone());
+            let base = gl_target(&re);
+            levelled_map(&re, &ram);
+            ram.write(0x60 << 16, &texel.repeat(1 << 16));
+            // 16-bit texels of `kind`, DECAL.
+            re.write32(base + TEX_MODE, (0x0129_1917 & !(0x3f << 18 | 3)) | kind << 20 | 1 << 18 | 1);
+            re.write32(base + DRAWMODE, 0x0040_8078);
+            gl_rect(&re, (0, 1), (3, 1), 0x5028_1440);
+            re.wait_idle();
+            let got = u32::from_be_bytes(ram.bytes(0x0100_0000 + 512 + 4, 4).try_into().unwrap());
+            assert_eq!(got, want, "kind {kind} texel {texel:?} mode {mode}: {got:#010x}");
+        }
+    });
+}
+
+/// A colour-index target in tile 0x100: its BufMode and bytes a pixel,
+/// and the index mask. CI8 and CI12.
+const CI: [(u32, usize, u32); 2] = [(0x000, 1, 0xff), (0x104, 2, 0xfff)];
+
+/// The index at (x, y) of a `CI` target.
+fn ci_at(ram: &O2Memory, bytes: usize, x: usize, y: usize) -> u32 {
+    ram.bytes(0x0100_0000 + y * 512 + x * bytes, bytes).iter().fold(0, |v, &b| v << 8 | b as u32)
+}
+
+/// A flat colour index is FG's low bits, on a line as on a triangle: read
+/// as RGBA it was FG >> 24, index 0.
+#[test]
+fn a_flat_colour_index_is_fg_s_low_bits() {
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    on_both_engines(|mode| {
+        for (bufmode, bytes, mask) in CI {
+            let ram = Arc::new(O2Memory::single(32 << 20));
+            let re = TestRe::new(ram.clone());
+            let base = 0x1500_0000;
+            re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+            re.write32(base + BUFMODE_DST, bufmode);
+            re.write32(base + DRAWMODE, 0x0040_0078);
+            re.write32(base + FG, 0x0000_fa42);
+            re.write32(base + PRIMITIVE, 0x0100_0000);
+            re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(1) as u64);
+            re.write64(base + (TRI_V0 + 8) + 0x800, (gl(4) as u64) << 32 | gl(1) as u64);
+            re.write32(base + PRIMITIVE, 0x0200_0000);
+            let v = |x: u32, y: u32| (gl(x) as u64) << 32 | gl(y) as u64;
+            re.write64(base + TRI_V0, v(0, 4));
+            re.write64(base + TRI_V0 + 8, v(4, 4));
+            re.write64(base + (TRI_V0 + 16) + 0x800, v(0, 8));
+            re.wait_idle();
+            assert_eq!((ci_at(&ram, bytes, 2, 1), ci_at(&ram, bytes, 1, 5)), (0xfa42 & mask, 0xfa42 & mask), "mode {mode} {bufmode:#x}");
+        }
+    });
+}
+
+/// A smooth colour index steps on the alpha stepper, 8.12 for CI8 and
+/// 12.8 for CI12, truncated and not clamped: it took the red plane.
+#[test]
+fn a_smooth_colour_index_steps_on_alpha() {
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    on_both_engines(|mode| {
+        for (bufmode, bytes, mask) in CI {
+            let ram = Arc::new(O2Memory::single(32 << 20));
+            let re = TestRe::new(ram.clone());
+            let base = 0x1500_0000;
+            re.write64(base + TLB_A, (0x8000u64 | 0x100) << 48);
+            re.write32(base + BUFMODE_DST, bufmode);
+            re.write32(base + DRAWMODE, 0x0041_0078);
+            // One index below the top, so the third pixel wraps to 0.
+            let one = if mask == 0xff { 1u32 << 12 } else { 1 << 8 };
+            let start = (mask - 1) * one + one / 2;
+            let shade = |alpha: u32, slope: u32| {
+                re.write64(base + SHADE_R, 0x0001_1000);
+                re.write64(base + SHADE_R + 8, alpha as u64);
+                re.write64(base + SHADE_GRAD, 0);
+                re.write64(base + SHADE_GRAD + 16, slope as u64);
+            };
+            let v = |x: u32, y: u32| (gl(x) as u64) << 32 | gl(y) as u64;
+            shade(start, one);
+            re.write32(base + PRIMITIVE, 0x0100_0000);
+            re.write64(base + TRI_V0, v(1, 1));
+            re.write64(base + (TRI_V0 + 8) + 0x800, v(5, 1));
+            re.write32(base + PRIMITIVE, 0x0200_0000);
+            let tri = |y: u32| {
+                re.write64(base + TRI_V0, v(1, y));
+                re.write64(base + TRI_V0 + 8, v(5, y));
+                re.write64(base + (TRI_V0 + 16) + 0x800, v(1, y + 4));
+            };
+            tri(8);
+            // No slopes: the start alone.
+            shade(start, 0);
+            tri(16);
+            re.wait_idle();
+            let row = |y: usize| [1, 2, 3].map(|x| ci_at(&ram, bytes, x, y));
+            let ramp = [mask - 1, mask, 0];
+            assert_eq!((row(1), row(8), row(16)), (ramp, ramp, [mask - 1; 3]), "mode {mode} {bufmode:#x}");
+        }
+    });
+}
+
+/// A stippled rectangle takes its pattern from its own left end, also
+/// where that is off the screen; an opaque one's zeros are BG.
+#[test]
+fn a_rectangle_s_stipple_starts_at_its_left_end() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, 0x78 | draw::POLY_STIPPLE | draw::OPAQUE_STIPPLE);
+    re.write32(base + STIPPLE_MODE, 0x001f_0000);
+    re.write32(base + FG, 0x1100_00ff);
+    re.write32(base + BG, 0x2200_00ff);
+    re.write32(base + STIPPLE_PATTERN, 0x9000_0000);
+    // Columns -3 to 12 of row 1: bit 3 of the pattern falls on column 0.
+    re.write32(base + WINOFFSET_DST, 0xfffd_0000);
+    re.write32(base + PRIMITIVE, 0x0302_0000);
+    re.write32(base + VERTEX_0, 1);
+    re.write32(base + (VERTEX_1 | 0x800), 15 << 16 | 1);
+    re.wait_idle();
+    assert_eq!(reds8(&ram, 1)[..4], [0x11, 0x22, 0x22, 0x22]);
+}
+
+/// glPolygonStipple as IRIX does it: the 32 x 32 pattern is copied from
+/// memory into the stencil byte alone, and triangles test it.
+#[test]
+fn a_polygon_stipple_loaded_into_the_stencil_byte_masks_a_triangle() {
+    let lit = |x: u32, row: u32| (x + 3 * row) % 5 == 0;
+    let gl = |c: u32| 0x4800_0000 | (c * 64);
+    on_both_engines(|mode| {
+        let ram = Arc::new(O2Memory::single(32 << 20));
+        let re = TestRe::new(ram.clone());
+        let base = gl_target(&re);
+        let (src, page) = (0x1038_f000u32, 0x0050_0000u32);
+        let idx = (src >> 12) & 31;
+        re.write64(base + TLB_LINEAR_A + 8 * (idx / 2), if idx & 1 == 1 { 0x8000_0000 | (page >> 12) as u64 } else { (0x8000_0000 | (page >> 12) as u64) << 32 });
+        for row in 0..32 {
+            for x in 0..32 {
+                ram.write((page + row * 128 + x * 4) as usize, &(if lit(x, row) { 0xff00_0000u32 } else { 0 }).to_be_bytes());
+                ram.write(0x0110_0000 + (row * 512 + x * 4) as usize, &0x0012_3456u32.to_be_bytes());
+            }
+        }
+        // The upload: DrawMode 0x600040, a transfer writing byte 3 of the
+        // depth and stencil buffer, from the top row down.
+        re.write32(base + BUFMODE_SRC, 0x1228);
+        re.write32(base + BUFMODE_DST, 0xa28);
+        re.write32(base + DRAWMODE, 0x0060_0040);
+        re.write32(base + PRIMITIVE, 0x0300_0000);
+        re.write32(base + XFER_STEP_X, 4);
+        re.write32(base + XFER_STEP_ROW, 4);
+        re.write64(base + TRI_V0, (gl(0) as u64) << 32 | gl(31) as u64);
+        re.write64(base + TRI_V0 + 8, (gl(31) as u64) << 32 | gl(0) as u64);
+        re.write32(base + (XFER_SRC | 0x800), src);
+        re.wait_idle();
+        // Stencil EQUAL 0xff, all KEEP.
+        re.write32(base + BUFMODE_DST, 0x220);
+        re.write32(base + STENCIL_MODE, 0xffff_2000);
+        re.write32(base + DRAWMODE, 0x0040_0079);
+        re.write32(base + PRIMITIVE, 0x0200_0000);
+        re.write32(base + FG, 0x7700_00ff);
+        let v = |x: u32, y: u32| (gl(x) as u64) << 32 | gl(y) as u64;
+        re.write64(base + TRI_V0, v(0, 0));
+        re.write64(base + TRI_V0 + 8, v(24, 0));
+        re.write64(base + (TRI_V0 + 16) + 0x800, v(0, 24));
+        re.wait_idle();
+        let mut drawn = 0;
+        for y in 1..12 {
+            for x in 1..12 {
+                let want = lit(x, 31 - y);
+                assert_eq!(ram.bytes(0x0100_0000 + (y * 512 + x * 4) as usize, 1)[0] == 0x77, want, "mode {mode} ({x}, {y})");
+                drawn += u32::from(want);
+                assert_eq!(ram.bytes(0x0110_0000 + (y * 512 + x * 4 + 1) as usize, 3), [0x12, 0x34, 0x56], "depth kept");
+            }
+        }
+        assert!(drawn > 10);
+    });
+}
+
+/// Draw states no stage implements are counted, whatever draws them.
+#[test]
+fn an_unimplemented_draw_state_is_counted() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let (point, line, rect) = (0u32, 1u32 << 24, 3u32 << 24);
+    let gl = draw::GL | 0x70;
+    type Case<'a> = (u32, u32, &'a [(u32, u32)], &'a str);
+    let cases: &[Case] = &[
+        (0x70 | draw::DEPTH_TEST, rect, &[], "depth or stencil test on a 2D command"),
+        (0x70 | draw::TEXTURE, rect, &[], "texture or alpha test on a 2D command"),
+        (0x70 | draw::FOG, rect, &[], "fog on a 2D command"),
+        (gl | draw::FOG, point, &[(BUFMODE_DST, 0x200)], "fog on a colour index buffer"),
+        (gl | 1 << 13, rect, &[], "draw mode coverage bit 13"),
+        (gl | draw::ANTIALIAS_LINE | draw::LINE_STIPPLE, line, &[], "stipple on an antialiased line"),
+        (gl | draw::POLY_STIPPLE | draw::OPAQUE_STIPPLE | draw::BLEND, rect, &[], "opaque polygon stipple with fragment tests"),
+        (gl | draw::DEPTH_TEST, rect, &[(DEPTH_FUNC, 1 << 24)], "depth func tag clear (bit 24)"),
+        (gl | draw::STENCIL_TEST, rect, &[(STENCIL_MODE, 0x0000_7600)], "stencil op 6 (taken as KEEP)"),
+        (gl | draw::STENCIL_TEST, rect, &[(STENCIL_MODE, 0x0000_f000)], "stencil compare code past 7"),
+        (gl | draw::ALPHA_TEST, rect, &[(ALPHA_TEST, 0x800)], "alpha test code 8"),
+        (gl | draw::LOGIC_OP, rect, &[(LOGIC_OP, 16)], "logic op code past 15"),
+        (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x500)], "blend op 5"),
+        (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x0d0)], "blend source factor 13"),
+        (gl | draw::BLEND, rect, &[(BLEND_FUNC, 0x00c)], "blend destination factor 12"),
+        (gl | draw::TEXTURE, rect, &[(TEX_MODE, 3 << 20 | 1 << 18)], "texture kind 3 depth 1 (drawn untextured)"),
+        (gl | draw::TEXTURE, rect, &[(TEX_MODE, 2 << 20 | 1 << 18 | 3 << 4)], "texture wrap code 3 (clamped to edge)"),
+        (gl | draw::TEXTURE, line, &[(TEX_MODE, 4 << 20 | 2 << 18)], "texture kind 4 depth 2 (drawn untextured)"),
+        (gl | draw::PIXEL_XFER | draw::POLY_STIPPLE | draw::OPAQUE_STIPPLE, rect, &[], "opaque polygon stipple on a pixel transfer"),
+    ];
+    for &(dm, prim, regs, want) in cases {
+        re.write32(base + BUFMODE_DST, 0x220);
+        for &(reg, v) in regs {
+            re.write32(base + reg, v);
+        }
+        re.write32(base + DRAWMODE, dm);
+        re.write32(base + (PRIMITIVE | 0x800), prim);
+        assert!(re.unhandled().contains_key(want), "{want}: {:?}", re.unhandled());
+    }
+    // A standing state is noted once, not once a primitive.
+    let want = "texture kind 4 depth 2 (drawn untextured)";
+    let once = re.unhandled()[want];
+    (0..50).for_each(|_| re.write32(base + (PRIMITIVE | 0x800), line));
+    assert_eq!(re.unhandled()[want], once);
+}
+
+/// Bits past 37 of a depth word are dropped and bit 37 is its sign.
+#[test]
+fn depth_words_step_in_38_bits() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    let word = |x: usize| u32::from_be_bytes(ram.bytes(0x0110_0000 + 512 + x * 4, 4).try_into().unwrap());
+    // Depth ALWAYS, written.
+    re.write32(base + DRAWMODE, 0x0040_0176);
+    re.write32(base + DEPTH_FUNC, 7 << 25);
+    re.write64(base + DEPTH_Z0, 1 << 38 | 5 << 12);
+    gl_rect(&re, (0, 0), (7, 3), 0x1100_00ff);
+    assert_eq!(word(1), 5);
+    re.write64(base + DEPTH_DZDX, 1 << 37);
+    gl_rect(&re, (0, 0), (7, 3), 0x1100_00ff);
+    assert_eq!((word(0), word(1)), (5, 0));
+}
+
+/// Factor 200 is 201/256: grey 128 over black fog reads 101, not 100.
+#[test]
+fn the_fog_factor_gains_one_above_128() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, 0x0040_4078);
+    re.write32(base + FOG_COLOR, 0);
+    re.write32(base + FOG_FS, 200 << 12);
+    gl_rect(&re, (0, 0), (7, 3), 0x8080_80ff);
+    assert_eq!(reds8(&ram, 1)[0], 101);
+}
+
+/// An X triangle (DrawMode's GL bit clear) takes the 2D vertex registers:
+/// a diamond, one left of the window, and the clip rectangle.
+#[test]
+fn an_x_triangle_is_drawn_from_the_2d_vertices() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, 0xf << 3);
+    re.write32(base + PRIMITIVE, 0x0200_0000);
+    let drawn = |fg: u32| -> Vec<(usize, usize)> {
+        (0..32).flat_map(|y| (0..32).map(move |x| (x, y)))
+            .filter(|&(x, y)| ram.bytes(0x0100_0000 + y * 512 + 4 * x, 4) == fg.to_be_bytes())
+            .collect()
+    };
+    let tri = |fg: u32, v: [(i32, i32); 3]| {
+        let w = |(x, y): (i32, i32)| (x as u32) << 16 | (y as u32 & 0xffff);
+        re.write32(base + VERTEX_0, w(v[0]));
+        re.write32(base + VERTEX_1, w(v[1]));
+        re.write32(base + VERTEX_2, w(v[2]));
+        re.write32(base + (FG | 0x800), fg);
+    };
+    // Sixteen pixels: rows 7 to 13 from x = 8, widest in the middle.
+    tri(0x0000_0004, [(8, 6), (12, 10), (8, 14)]);
+    let widths = [1, 2, 3, 4, 3, 2, 1];
+    let want: Vec<_> = widths.iter().enumerate().flat_map(|(i, &n)| (8..8 + n).map(move |x| (x, 7 + i))).collect();
+    assert_eq!(drawn(4), want);
+    // -5 is left of the window, not at 65531.
+    tri(0x0000_0005, [(-5, 20), (3, 20), (-5, 28)]);
+    let want: Vec<_> = (0..3).flat_map(|j| (0..3 - j).map(move |x| (x, 20 + j))).collect();
+    assert_eq!(drawn(5), want);
+    // ScrMask 0, inside: columns 8 and 9 of rows 0 to 31.
+    re.write64(base + CLIP_RECT0, 8u64 << 48 | 10 << 16 | 32);
+    re.write32(base + CLIP_MODE, 0x21);
+    tri(0x0000_0006, [(8, 6), (8, 14), (12, 10)]);
+    assert_eq!(drawn(6).len(), 7 + 5);
+    // The stipple's order across a triangle is unknown.
+    assert!(re.unhandled().is_empty(), "{:?}", re.unhandled());
+    re.write32(base + DRAWMODE, 0xf << 3 | draw::POLY_STIPPLE);
+    tri(0x0000_0007, [(8, 6), (12, 10), (8, 14)]);
+    assert!(format!("{:?}", re.unhandled()).contains("stipple on a 2D triangle"), "{:?}", re.unhandled());
+}
+
+/// Ties on a GL triangle's edges go to the left and top ones, in the
+/// interpreter and in the kernels alike.
+#[test]
+fn a_gl_triangle_takes_top_left_ties() {
+    let ram = Arc::new(O2Memory::single(32 << 20));
+    let re = TestRe::new(ram.clone());
+    let base = gl_target(&re);
+    re.write32(base + DRAWMODE, draw::GL | 0xf << 3);
+    re.write32(base + PRIMITIVE, 0x0200_0000);
+    re.write32(base + FG, !0);
+    // Vertices in 1/64 pixel; the pixels of one triangle, drawn alone.
+    let drawn = |v: [(u32, u32); 3]| -> Vec<(u32, u32)> {
+        re.wait_idle();
+        for y in 0..32 {
+            ram.write(0x0100_0000 + y * 512, &[0; 128]);
+        }
+        let w = |(x, y): (u32, u32)| (0x4800_0000 | x as u64) << 32 | (0x4800_0000 | y as u64);
+        re.write64(base + TRI_V0, w(v[0]));
+        re.write64(base + TRI_V0 + 8, w(v[1]));
+        re.write64(base + (TRI_V0 + 16) + 0x800, w(v[2]));
+        re.wait_idle();
+        (0..32)
+            .flat_map(|y| (0..32).map(move |x| (x, y)))
+            .filter(|&(x, y)| ram.bytes(0x0100_0000 + (y * 512 + 4 * x) as usize, 4) != [0; 4])
+            .collect()
+    };
+    let px = |x: u32, y: u32| (64 * x, 64 * y);
+    let was = super::jit::mode();
+    for mode in [super::jit::MODE_OFF, super::jit::MODE_SYNC] {
+        super::jit::set_mode(mode);
+        // The top edge is 1/64 above row 1, so its ties are all on the left.
+        let got = drawn([(64, 63), (320, 63), (64, 319)]);
+        assert_eq!(got, [(1, 1), (2, 1), (3, 1), (4, 1), (1, 2), (2, 2), (3, 2), (1, 3), (2, 3), (1, 4)], "mode {mode}");
+        // Mirrored, the vertical edge is a right one and column 15 is left out.
+        let got = drawn([(960, 63), (704, 63), (960, 319)]);
+        assert_eq!(got, [(12, 1), (13, 1), (14, 1), (13, 2), (14, 2), (14, 3)], "mode {mode}");
+        // A square cut along both diagonals and down the middle, then across it.
+        let cut = [[(8, 8), (12, 8), (12, 16)], [(8, 8), (12, 16), (8, 16)], [(12, 8), (16, 8), (16, 16)], [(12, 8), (16, 16), (12, 16)]];
+        for turned in [false, true] {
+            let mut got: Vec<_> = cut.iter().flat_map(|t| drawn(t.map(|(x, y)| if turned { px(y, x) } else { px(x, y) }))).collect();
+            got.sort_by_key(|&(x, y)| (y, x));
+            let want: Vec<_> = (8..16).flat_map(|y| (8..16).map(move |x| (x, y))).collect();
+            assert_eq!(got, want, "mode {mode} turned {turned}");
+        }
+    }
+    super::jit::set_mode(was);
 }

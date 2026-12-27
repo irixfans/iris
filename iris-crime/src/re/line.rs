@@ -19,16 +19,24 @@ pub(super) struct LineFrag {
     dc: [i64; 4],
     flat: [u32; 4],
     fmt: u32,
+    /// A colour index's (shift, mask) on the alpha stepper.
+    ci: (u32, u32),
     nar: Narrow,
     half_off: usize,
     blend: bool,
     func: u32,
     konst: u32,
-    depth: bool,
-    zmask: bool,
+    fog: bool,
+    /// The fog stepper: its start and its slope along the major axis.
+    f0: i64,
+    df: i64,
+    fog_colour: u32,
+    atest: bool,
+    afunc: u32,
+    aref: u32,
+    zs: ZsTest,
     z0: i64,
     dz: i64,
-    zfunc: u32,
     pub(super) aa: bool,
     /// Antialias.cov: the coverage of the first (15:8) and last (7:0)
     /// pixels, in 1/64.
@@ -50,6 +58,10 @@ impl LineFrag {
     fn colour_after(&self, k: i64) -> [u32; 4] {
         if !self.smooth {
             return self.flat;
+        }
+        // A colour index is on the alpha stepper, not clamped; `pack` takes it from red.
+        if self.fmt == 0 {
+            return [((self.c0[3] + self.dc[3] * k) >> self.ci.0) as u32 & self.ci.1, 0, 0, 0];
         }
         [0, 1, 2, 3].map(|i| ((self.c0[i] + self.dc[i] * k) >> 12).clamp(0, 255) as u32)
     }
@@ -103,7 +115,7 @@ impl LineFrag {
     /// coverage (`AA_COVERAGE`) per pixel.
     pub(super) fn block<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, b: &Block8, cov: &[u8; 64]) {
         let cbase = block_base(r, mem, self.dst, b);
-        let zbase = if self.depth { block_base(r, mem, ZBUF, b) } else { None };
+        let zbase = if self.zs.on() { block_base(r, mem, ZBUF, b) } else { None };
         // The compiled kernel draws blocks whose buffers are all mapped.
         if let (Some(j), Some(co)) = (&self.jit, cbase) {
             if let Some(zo) = if j.zbuf() { zbase } else { Some(0) } {
@@ -119,6 +131,12 @@ impl LineFrag {
             if let Some(t) = &self.tex {
                 if let Some(tc) = self.texel(r, mem, t, d, c) {
                     c = tc;
+                    fr = [0; 3];
+                }
+            }
+            if self.fog {
+                c = CrimeRe::fog_rgb(self.fog_colour, self.f0 + self.df * d, c);
+                if self.smooth {
                     fr = [0; 3];
                 }
             }
@@ -138,19 +156,17 @@ impl LineFrag {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    // Always inline: as a call, every line pixel passed its colour arrays through the stack.
+    #[inline(always)]
     fn plot<R: RegFile + ?Sized>(&self, r: &R, mem: &mut RamWindow, x: u32, y: u32, [cr, cg, cb, ca]: [u32; 4], frac: [u32; 3], dmaj: i64, co: Option<usize>, zo: Option<usize>) {
-        if self.depth {
+        // GL order, as for triangles: the alpha test before the buffer.
+        if self.atest && !CrimeRe::alpha_pass(self.afunc, self.aref, ca) {
+            return;
+        }
+        if self.zs.on() {
             let zs = ((self.z0 + dmaj * self.dz) >> 12).clamp(0, 0xff_ffff) as u32;
-            if let Some(zo) = zo {
-                let old = CrimeRe::get_px(mem, zo, 4);
-                let zd = old & 0xff_ffff;
-                if !cmp_fn(self.zfunc, zs, zd) {
-                    return;
-                }
-                if self.zmask && zs != zd {
-                    mem.put_be(zo, 4, (old & 0xff00_0000) | zs);
-                }
+            if zo.is_some_and(|zo| !self.zs.test(mem, zo, zs)) {
+                return;
             }
         }
         let Some(o) = co else { return };
@@ -164,7 +180,7 @@ impl LineFrag {
             let c = [cr, cg, cb, sa];
             let c = if self.blend { CrimeRe::blend(func, konst, c, CrimeRe::unpack332(CrimeRe::get_px(mem, o, 1))) } else { c };
             CrimeRe::put(r, mem, o, 1, CrimeRe::pack332(c, CrimeRe::dithers(dm).then_some((x, y)), if self.blend && self.smooth { [0; 3] } else { frac }));
-        } else if let Narrow::Half(_) = self.nar {
+        } else if matches!(self.nar, Narrow::Half(_)) && self.fmt != 0 {
             let o = o + self.half_off;
             let d = CrimeRe::get_px(mem, o, 2);
             let e = |v: u32| (v << 3) | (v >> 2);
@@ -185,7 +201,9 @@ impl LineFrag {
             } else {
                 [cr, cg, cb, ca]
             };
-            CrimeRe::put(r, mem, o, self.dst.bd, self.pack(r8, g8, b8, ca));
+            // Only an index gets here with a half to write.
+            let (o, n) = if matches!(self.nar, Narrow::Half(_)) { (o + self.half_off, 2) } else { (o, self.dst.bd) };
+            CrimeRe::put(r, mem, o, n, self.pack(r8, g8, b8, ca));
         }
     }
 }
@@ -210,7 +228,7 @@ impl PaintFrag {
         let nar = CrimeRe::narrow(dmode, dst.bd);
         // Dithered like any other fragment: IRIX's GL falls back to a
         // dithered rectangle when a clear colour is off the dither grid.
-        let dither = nar != Narrow::Word && CrimeRe::dithers(g(DRAWMODE));
+        let dither = nar != Narrow::Word && (dmode >> 4) & 0xf != 0 && CrimeRe::dithers(g(DRAWMODE));
         PaintFrag {
             dst,
             dmode,
@@ -248,6 +266,7 @@ impl PaintFrag {
                 let rgba = [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
                 CrimeRe::put(r, mem, o + off, 1, CrimeRe::pack332(rgba, self.dither.then_some((x, y)), [8; 3]));
             }
+            Narrow::Half(off) if (self.dmode >> 4) & 0xf == 0 => CrimeRe::put(r, mem, o + off, 2, c),
             Narrow::Half(off) => {
                 let ch = |sh: u32| {
                     let v = (c >> sh) & 0xff;
@@ -290,22 +309,27 @@ impl CrimeRe {
         let (ma, mb, na, nb) = if steep { (a.1, b.1, a.0, b.0) } else { (a.0, b.0, a.1, b.1) };
         // A point covers the pixel its coordinates fall in (4191.984 is row
         // 4191 on the real O2); a line's ends round to the nearest centre.
-        // An antialiased line's ends round half down (an end at 4120.5
-        // starts on 4120, with its end coverage).
-        // Coordinates in 1/64 pixel: v / 64 taken down, half down, or to
-        // the nearest with halves away from zero.
+        // Coordinates in 1/64 pixel: v / 64 taken down, or to the nearest
+        // with halves away from zero.
         let end = |v: i64| -> i32 {
             (if point {
                 div_floor(v, 64)
-            } else if aa {
-                -div_floor(-(v - 32), 64)
             } else if v >= 0 {
                 div_floor(v + 32, 64)
             } else {
                 -div_floor(-v + 32, 64)
             }) as i32
         };
-        let (s0, s1) = (end(ma), end(mb));
+        // An antialiased end halfway between two centres takes the inner one,
+        // whose Antialias.cov value the driver computes.
+        let d: i64 = if mb > ma { 1 } else { -1 };
+        let (s0, s1) = if aa {
+            ((d * div_floor(d * ma + 32, 64)) as i32, (-d * div_floor(-d * mb + 32, 64)) as i32)
+        } else {
+            (end(ma), end(mb))
+        };
+        // Ends inside one sample's interval cross: nothing to draw.
+        let crossed = aa && i64::from(s1 - s0) * d < 0;
         let f = Self::line_frag(r, dst, steep, s0, s1, point, aa);
         let step = if s1 >= s0 { 1 } else { -1 };
         // The minor coordinate at major pixel m, exactly: nnum(m) / nden
@@ -326,6 +350,9 @@ impl CrimeRe {
         let mut put = |mm: i32, nn: i32, cov: u8| if steep { acc.add(nn, mm, cov, true) } else { acc.add(mm, nn, cov, true) };
         let mut m = s0;
         loop {
+            if crossed {
+                break;
+            }
             // An antialiased line draws both ends, each at its coverage.
             if m == s1 && skip_last && s1 != s0 && !aa {
                 break;
@@ -362,11 +389,10 @@ impl CrimeRe {
                             continue;
                         }
                         let t = AA_COVERAGE[bucket][q.unsigned_abs().min(15) as usize];
-                        // Unblended, a fragment at least half covered is
-                        // drawn whole, whatever its colour's alpha (IRIS
-                        // GL's RGB colours carry alpha 0: amesh's lines).
+                        // Coverage scales only alpha: blended or not, every
+                        // covered fragment is written (amesh's lines).
                         let tc = t * endc;
-                        if tc > 0 && (blend || 2 * tc >= 255 * 64) {
+                        if tc > 0 {
                             put(m, p, t as u8);
                         }
                     }
@@ -416,6 +442,8 @@ impl CrimeRe {
         // A1R5G5B5 pixel in one half of each word (the icon catalog's).
         let nar = Self::narrow(g(BUFMODE_DST), dst.bd);
         let half = matches!(nar, Narrow::Half(_));
+        // A 16-bit index takes all of FG's low half, 12 bits or not.
+        let flat_mask = if half { 0xffff } else { Self::ci_form(g(BUFMODE_DST)).1 };
         let r64 = |off: u32| (((g(off) as u64) << 32) | g(off + 4) as u64) as i64;
         let s32r = |off: u32| g(off) as i32 as i64;
         let flags = g(TEX_COORD_SCALE);
@@ -433,22 +461,31 @@ impl CrimeRe {
                 slope(SHADE_GRAD + 16, SHADE_GRAD + 24),
                 slope(SHADE_GRAD + 20, SHADE_GRAD + 28),
             ],
-            flat: [fgw >> 24, (fgw >> 16) & 0xff, (fgw >> 8) & 0xff, fgw & 0xff],
+            // A colour index is FG's low bits, which `pack` takes from red.
+            flat: [if fmt == 0 { fgw & flat_mask } else { fgw >> 24 }, (fgw >> 16) & 0xff, (fgw >> 8) & 0xff, fgw & 0xff],
             fmt,
+            ci: Self::ci_form(g(BUFMODE_DST)),
             nar,
             half_off: if let Narrow::Half(o) = nar { o } else { 0 },
-            blend: dm & draw::BLEND != 0 && (dst.bd == 4 || nar != Narrow::Word) && (fmt != 0 || half),
+            blend: dm & draw::BLEND != 0 && (dst.bd == 4 || nar != Narrow::Word) && fmt != 0,
             func: g(BLEND_FUNC),
             konst: g(BLEND_CONST),
-            // Depth (draw mode bit 2, write bit 1), as for triangles: the
-            // stencil/depth word through TLB C, Z 25.12 from the first pixel
+            // Fog, on RGB only: the start at the first pixel, the slope on
+            // the major axis as the library writes it.
+            fog: dm & draw::FOG != 0 && !point && fmt != 0,
+            f0: s32r(FOG_FS),
+            df: if steep { s32r(FOG_DFDY) } else { s32r(FOG_DFDX) },
+            fog_colour: g(FOG_COLOR),
+            // The alpha test needs an RGB destination, as for triangles.
+            atest: dm & draw::ALPHA_TEST != 0 && fmt != 0,
+            afunc: (g(ALPHA_TEST) >> 8) & 7,
+            aref: g(ALPHA_TEST) & 0xff,
+            // Depth and stencil through TLB C, Z 25.12 from the first pixel
             // with the slope along the major axis (the driver zeroes the
             // other).
-            depth: dm & draw::DEPTH_TEST != 0,
-            zmask: dm & draw::DEPTH_MASK != 0,
-            z0: r64(DEPTH_Z0),
-            dz: if steep { r64(DEPTH_DZDY) } else { r64(DEPTH_DZDX) },
-            zfunc: (g(DEPTH_FUNC) >> 25) & 7,
+            zs: ZsTest::new(r),
+            z0: depth_word(r64(DEPTH_Z0)),
+            dz: depth_word(if steep { r64(DEPTH_DZDY) } else { r64(DEPTH_DZDX) }),
             aa,
             ends: g(AA_COV),
             tex: if dm & draw::TEXTURE != 0 { Texture::from_regs(r) } else { None },
@@ -560,19 +597,24 @@ impl LineFrag {
             out,
             smooth: self.smooth,
             steep: self.steep,
-            dither: CrimeRe::dithers(dm) && self.nar != Narrow::Word,
+            dither: CrimeRe::dithers(dm) && self.nar != Narrow::Word && self.fmt != 0,
+            fog: self.fog,
             blend: self.blend.then_some((self.func & 0xfff) as u16),
-            depth: self.depth.then_some((self.zfunc as u8, self.zmask)),
+            atest: self.atest.then_some(self.afunc as u8),
+            depth: self.zs.key().0,
+            stencil: self.zs.key().1,
             aa: self.aa,
             tex,
         };
         let pl = |v0: i64, dx: i64| CtxPlane { v0, dx, dy: 0 };
         ctx.rx = self.s0 as i64;
+        (ctx.ci_shift, ctx.ci_mask) = self.ci;
         ctx.s1 = self.s1 as i64;
         ctx.ends = self.ends;
         ctx.shade = std::array::from_fn(|k| pl(self.c0[k], self.dc[k]));
         ctx.cref = self.flat;
         ctx.zp = pl(self.z0, self.dz);
+        ctx.fogp = pl(self.f0, self.df);
         ctx.sqp = pl(self.sq0, self.ds);
         ctx.tqp = pl(self.tq0, self.dt);
         ctx.qp = pl(self.q0, self.dq);
@@ -594,6 +636,7 @@ impl PaintFrag {
         let rgba = |c: u32| [c >> 24, (c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff];
         let px = |c: u32| match self.nar {
             Narrow::Byte332(_) => CrimeRe::pack332(rgba(c), None, [8; 3]),
+            Narrow::Half(_) if (self.dmode >> 4) & 0xf == 0 => c & 0xffff,
             Narrow::Half(_) => (((c & 0xff) >= 0x80) as u32) << 15 | ((c >> 24) & 0xff) >> 3 << 10 | ((c >> 16) & 0xff) >> 3 << 5 | ((c >> 8) & 0xff) >> 3,
             Narrow::Word => CrimeRe::lane(CrimeRe::convert(c, 0x20, self.dmode, self.dst.bd), 0, self.dst.bd),
         };

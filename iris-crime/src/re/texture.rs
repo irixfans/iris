@@ -120,6 +120,10 @@ pub(super) fn texel16(typ: u32, p: u32) -> [u32; 4] {
 }
 
 impl Texture {
+    pub(super) fn supported(typ: u32, depth: u32) -> bool {
+        matches!((typ, depth), (1 | 2, 1 | 2) | (4..=8, 1))
+    }
+
     pub(super) fn from_regs<R: RegFile + ?Sized>(r: &R) -> Option<Texture> {
         let g = |off: u32| r[(off / 4) as usize];
         let mode = g(TEX_MODE);
@@ -127,7 +131,7 @@ impl Texture {
         // RGBA4 and LA8 come only 16 bits wide (spec figure 7-7); so do
         // alpha, intensity and luminance alone, as IRIX uses them (bzflag's
         // and Macau's maps), laid out as LA8 (see `texel16`).
-        if !matches!((typ, depth), (1 | 2, 1 | 2) | (4..=8, 1)) {
+        if !Self::supported(typ, depth) {
             return None;
         }
         let fmt_hi = g(TEX_FORMAT);

@@ -37,11 +37,19 @@ struct TriInv {
     aref: Value,
     bconst: [Value; 4],
     fogc: [Value; 4],
+    sten: StencilInv,
+    tex: Option<TexInv>,
+    /// A colour index's shift and mask, for a shaded one.
+    index: Option<(Value, Value)>,
+}
+
+/// The stencil test's values (`SCtx`), the reference also masked.
+#[derive(Clone, Copy)]
+struct StencilInv {
     sref_m: Value,
     sref: Value,
     svmask: Value,
     swmask: Value,
-    tex: Option<TexInv>,
 }
 
 /// One pixel of a triangle: its coordinates, its row and column in the
@@ -87,15 +95,20 @@ impl E<'_> {
         let aref = if k.atest.is_some() { self.sld32(crm_soff!(aref)) } else { z };
         let bconst = if k.blend.is_some() { self.sld32x4(crm_soff!(bconst)) } else { [z; 4] };
         let fogc = if k.fog { self.sld32x4(crm_soff!(fogc)) } else { [z; 4] };
-        let (sref, svmask, swmask, sref_m) = if k.stencil.is_some() {
-            let (s, v, w) = (self.sld32(crm_soff!(sref)), self.sld32(crm_soff!(svmask)), self.sld32(crm_soff!(swmask)));
-            let sm = self.b.ins().band(s, v);
-            (s, v, w, sm)
-        } else {
-            (z, z, z, z)
-        };
+        let sten = self.stencil_inv(k.stencil.is_some());
         let tex = k.tex.map(|t| self.tex_inv(t));
-        TriInv { shade, z: zi, fog: fogi, st, cref, flat, aref, bconst, fogc, sref_m, sref, svmask, swmask, tex }
+        let index = (k.shaded && k.out.ptype == 0 && k.tex.is_none() && !k.fog).then(|| (self.ld32(crm_off!(ci_shift)), self.ld32(crm_off!(ci_mask))));
+        TriInv { shade, z: zi, fog: fogi, st, cref, flat, aref, bconst, fogc, sten, tex, index }
+    }
+
+    fn stencil_inv(&mut self, on: bool) -> StencilInv {
+        if !on {
+            let z = self.c(0);
+            return StencilInv { sref_m: z, sref: z, svmask: z, swmask: z };
+        }
+        let (sref, svmask, swmask) = (self.sld32(crm_soff!(sref)), self.sld32(crm_soff!(svmask)), self.sld32(crm_soff!(swmask)));
+        let sref_m = self.b.ins().band(sref, svmask);
+        StencilInv { sref_m, sref, svmask, swmask }
     }
 
     /// Field `f` (0 v0, 1 dx, 2 dy) of the plane at context offset `off`.
@@ -333,7 +346,7 @@ impl E<'_> {
             self.need(ok, next);
         }
         if let Some(zi) = inv.z {
-            self.depth_stencil(k, inv, px.v[zi], px, a.zo, next);
+            self.depth_stencil((k.depth, k.stencil), &inv.sten, px.v[zi], (px.row512, px.col), a.zo, next);
         }
         let (at, n) = self.pixel_at_rc(a.co, px.row512, px.col);
         let colour = match src {
@@ -355,6 +368,11 @@ impl E<'_> {
             }
             Some(c) => self.pack(c),
             None if !k.shaded && k.tex.is_none() => inv.flat,
+            None if inv.index.is_some() => {
+                let ((shift, mask), alpha) = (inv.index.unwrap(), shade_v.unwrap()[3]);
+                let v = self.b.ins().ushr(alpha, shift);
+                self.b.ins().band(v, mask)
+            }
             None => {
                 let c = rgba(self);
                 self.pack(c)
@@ -380,16 +398,16 @@ impl E<'_> {
 
     /// The stencil and depth tests and writes, `zv` the depth stepper's
     /// value; to `next` when the fragment goes no further.
-    fn depth_stencil(&mut self, k: TriKey, inv: &TriInv, zv: Value, px: &Px, zo: Value, next: Block) {
+    fn depth_stencil(&mut self, (depth, stencil): (Option<(u8, bool)>, Option<[u8; 4]>), inv: &StencilInv, zv: Value, (row512, col): (Value, Value), zo: Value, next: Block) {
         let zs = self.b.ins().sshr_imm_s(zv, 12);
         let zs = self.clamp(zs, 0, 0xff_ffff);
-        let c4 = self.b.ins().ishl_imm_s(px.col, 2);
-        let zg = self.b.ins().iadd(zo, px.row512);
+        let c4 = self.b.ins().ishl_imm_s(col, 2);
+        let zg = self.b.ins().iadd(zo, row512);
         let zg = self.b.ins().iadd(zg, c4);
         let old = self.load_px(zg, 4);
         let sd = self.b.ins().ushr_imm_s(old, 24);
         let zd = self.b.ins().band_imm_s(old, 0xff_ffff);
-        if let Some([sfunc, fail, _, _]) = k.stencil {
+        if let Some([sfunc, fail, _, _]) = stencil {
             let sdm = self.b.ins().band(sd, inv.svmask);
             let ok = self.cmp(sfunc, inv.sref_m, sdm);
             let failb = self.b.create_block();
@@ -408,11 +426,11 @@ impl E<'_> {
             self.b.switch_to_block(cont);
             self.b.seal_block(cont);
         }
-        let zpass = match k.depth {
+        let zpass = match depth {
             Some((f, _)) => self.cmp(f, zs, zd),
             None => self.b.ins().iconst(I8, 1),
         };
-        let s = match k.stencil {
+        let s = match stencil {
             Some([_, _, zfail, pass]) => {
                 let a = self.sop(inv, pass, sd);
                 let b = self.sop(inv, zfail, sd);
@@ -420,7 +438,7 @@ impl E<'_> {
             }
             None => sd,
         };
-        let z = match k.depth {
+        let z = match depth {
             Some((_, true)) => self.b.ins().select(zpass, zs, zd),
             _ => zd,
         };
@@ -437,7 +455,7 @@ impl E<'_> {
 
     /// `TriFrag::sop`: stencil op `op` on stored value `s`, through the
     /// write mask.
-    fn sop(&mut self, inv: &TriInv, op: u8, s: Value) -> Value {
+    fn sop(&mut self, inv: &StencilInv, op: u8, s: Value) -> Value {
         let v = match op {
             1 => self.c(0),
             2 => self.b.ins().band_imm_s(inv.sref, 0xff),
@@ -473,9 +491,13 @@ impl E<'_> {
             // Colour starts and slopes along the major axis.
             let shade: [P; 4] = if k.smooth { std::array::from_fn(|i| e.plane_ld(plane_off(crm_off!(shade), i))) } else { [P([z; 3]); 4] };
             let flat = if !k.smooth { e.ld32x4(crm_off!(cref)) } else { [z; 4] };
-            let zp = if k.depth.is_some() { e.plane_ld(crm_off!(zp)) } else { P([z; 3]) };
+            let zp = if k.depth.is_some() || k.stencil.is_some() { e.plane_ld(crm_off!(zp)) } else { P([z; 3]) };
             let tp = if k.tex.is_some() { [e.plane_ld(crm_off!(sqp)), e.plane_ld(crm_off!(tqp)), e.plane_ld(crm_off!(qp))] } else { [P([z; 3]); 3] };
             let bconst = if k.blend.is_some() { e.sld32x4(crm_soff!(bconst)) } else { [z; 4] };
+            let aref = if k.atest.is_some() { e.sld32(crm_soff!(aref)) } else { z };
+            let fogc = if k.fog { e.sld32x4(crm_soff!(fogc)) } else { [z; 4] };
+            let fogp = if k.fog { e.plane_ld(crm_off!(fogp)) } else { P([z; 3]) };
+            let sten = e.stencil_inv(k.stencil.is_some());
             let tex = k.tex.map(|t| e.tex_inv(t));
             let col = e.b.ins().band_imm_s(i, 7);
             let row = e.b.ins().ushr_imm_s(i, 3);
@@ -499,6 +521,12 @@ impl E<'_> {
             } else {
                 (flat, [e.c(8); 3])
             };
+            if k.smooth && k.out.ptype == 0 {
+                let (shift, mask) = (e.ld32(crm_off!(ci_shift)), e.ld32(crm_off!(ci_mask)));
+                let v = at(e, shade[3], d);
+                let v = e.b.ins().ushr(v, shift);
+                c = [e.b.ins().band(v, mask), z, z, z];
+            }
             if let Some(t) = &tex {
                 // `LineFrag::texel`: nothing where q's divider value is 0.
                 let qv = at(e, tp[2], d);
@@ -537,6 +565,13 @@ impl E<'_> {
                 c = [out[0], out[1], out[2], out[3]];
                 fr = [out[4], out[5], out[6]];
             }
+            if k.fog {
+                let f = at(e, fogp, d);
+                c = e.fog_rgb(f, fogc, c);
+                if k.smooth {
+                    fr = [e.c(0); 3];
+                }
+            }
             if k.aa {
                 // The coverage, scaled by the end coverage at either end.
                 let cp = e.b.ins().iadd(a.extra, i);
@@ -558,26 +593,14 @@ impl E<'_> {
                 c[3] = e.b.ins().ushr_imm_s(a3, 6);
             }
             // `LineFrag::plot`.
-            if let Some((zf, zw)) = k.depth {
-                let zv = at(e, zp, d);
-                let zs = e.b.ins().sshr_imm_s(zv, 12);
-                let zs = e.clamp(zs, 0, 0xff_ffff);
-                let c4 = e.b.ins().ishl_imm_s(col, 2);
-                let r512 = e.b.ins().ishl_imm_s(row, 9);
-                let zg = e.b.ins().iadd(a.zo, r512);
-                let zg = e.b.ins().iadd(zg, c4);
-                let old = e.load_px(zg, 4);
-                let zd = e.b.ins().band_imm_s(old, 0xff_ffff);
-                let ok = e.cmp(zf, zs, zd);
+            if let Some(f) = k.atest {
+                let ok = e.cmp(f, c[3], aref);
                 e.need(ok, next);
-                if zw {
-                    let ch = e.b.ins().icmp(IntCC::NotEqual, zs, zd);
-                    e.when(ch, |e| {
-                        let hi = e.b.ins().band_imm_s(old, 0xff00_0000);
-                        let w = e.b.ins().bor(hi, zs);
-                        e.store_px(zg, 4, w);
-                    });
-                }
+            }
+            if k.depth.is_some() || k.stencil.is_some() {
+                let zv = at(e, zp, d);
+                let r512 = e.b.ins().ishl_imm_s(row, 9);
+                e.depth_stencil((k.depth, k.stencil), &sten, zv, (r512, col), a.zo, next);
             }
             let (at_, n) = e.pixel_at(a.co, i);
             let fr = if k.blend.is_some() && k.smooth { [e.c(0); 3] } else { fr };
@@ -593,7 +616,7 @@ impl E<'_> {
                     };
                     if k.dither { e.pack_at(x, y, c, fr) } else { e.pack332(c[0], c[1], c[2]) }
                 }
-                Nar::Half(_) => {
+                Nar::Half(_) if e.out.ptype != 0 => {
                     let dw = e.load_px(at_, 2);
                     let c = match k.blend {
                         Some(f) => {
@@ -613,7 +636,7 @@ impl E<'_> {
                     let v = e.pack1555(z, five[0], five[1], five[2]);
                     e.b.ins().bor(keep, v)
                 }
-                Nar::Word => {
+                Nar::Word | Nar::Half(_) => {
                     let rgb = match k.blend {
                         Some(f) => {
                             let dw = e.load_px(at_, 4);

@@ -217,8 +217,11 @@ pub(in crate::re) struct LineKey {
     /// Major axis y.
     pub steep: bool,
     pub dither: bool,
+    pub fog: bool,
+    pub atest: Option<u8>,
     pub blend: Option<u16>,
     pub depth: Option<(u8, bool)>,
+    pub stencil: Option<[u8; 4]>,
     pub aa: bool,
     pub tex: Option<TexKey>,
 }
@@ -256,7 +259,7 @@ impl Key {
     fn zbuf(&self) -> bool {
         match self {
             Key::Tri(k) => k.depth.is_some() || k.stencil.is_some(),
-            Key::Line(k) => k.depth.is_some(),
+            Key::Line(k) => k.depth.is_some() || k.stencil.is_some(),
             Key::Paint(_) => false,
             #[cfg(any(test, feature = "test-support"))]
             Key::StProbe => false,
@@ -302,6 +305,9 @@ pub(in crate::re) struct Ctx {
     pub bgv: u32,
     pub fgc: [u32; 4],
     pub bgc: [u32; 4],
+    /// A colour index's shift and mask on the alpha stepper.
+    pub ci_shift: u32,
+    pub ci_mask: u32,
 }
 
 /// What a kernel reads of the render state: one per render-state version
