@@ -76,6 +76,9 @@ pub mod crime_reg {
 /// CRIME interrupt bits that latch (CRIME 1.5 spec): 30, 24:22, 19:16.
 pub const CRIME_LATCHED_BITS: u64 = 0x41cf_0000;
 
+/// The rendering engine's level inputs; each has its latch three bits below.
+const CRIME_RE_LEVELS: u64 = 7 << 25;
+
 /// CRIME revision as reported to the guest: CRIME 1.1 (ID 0xa1), the value
 /// the PROM requires before it adds the graphics component. Every O2 has its
 /// GBE, with or without a keyboard and monitor, so this is the only revision
@@ -322,7 +325,10 @@ impl Crime {
             }
             // Read-only: the sources set it, not the CPU.
             crime_reg::INTSTAT => return,
-            crime_reg::HARDINT => return self.change(|s| s.latched &= val | !CRIME_LATCHED_BITS),
+            crime_reg::HARDINT => {
+                // A renderer latch cleared while its condition holds sets again.
+                return self.change(|s| s.latched = (s.latched & (val | !CRIME_LATCHED_BITS)) | (s.levels & CRIME_RE_LEVELS) >> 3);
+            }
             crime_reg::SOFTINT => return self.change(|s| s.soft = val & 0xf1ff_ffff),
             crime_reg::INTMASK => return self.change(|s| s.mask = val),
             _ => {}
@@ -350,6 +356,7 @@ impl crate::irq::InterruptController for Crime {
                 }
             } else if level {
                 s.levels |= bit;
+                s.latched |= (bit & CRIME_RE_LEVELS) >> 3;
             } else {
                 s.levels &= !bit;
             }

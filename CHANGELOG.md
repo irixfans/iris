@@ -312,6 +312,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   "the engine is still busy". If the engine is stuck, a save or a load says so and the machine runs on.
 - A reset clears the O2 rendering engine's registers, so an operating system booted after IRIX does not start with what
   IRIX left in them.
+- The O2's rendering engine raises CRIME's interface-buffer empty, full and idle interrupts.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
@@ -375,6 +376,24 @@ hashes are given where a change is easiest to understand by reading the commit.
 - A 16-bit GBE frame buffer shows RGB5 and 12-bit indexed pixels in their own colours; the top byte was dropped. O2.
 - GBE's 4-bit-a-channel RGB pixels show the right colours. O2.
 - GBE's crosshair cursor is drawn. O2.
+- O2: antialiased lines with blending off write every covered pixel.
+- O2: an antialiased line ending halfway between two pixels no longer draws the outer one.
+- O2: GL lines and shaded points take the stencil and alpha tests, and antialiased lines the stencil test.
+- O2: GL rectangles and flat points take the depth, stencil, alpha and blend stages.
+- O2: textured GL points show their texel instead of the flat colour.
+- O2: textured GL rectangles are no longer drawn in the flat colour.
+- O2: fog applies to GL points and rectangles.
+- O2: fog applies to GL lines.
+- O2: `glDrawPixels` and `glCopyPixels` take fog, texturing, the alpha, depth and stencil tests, blending,
+  dithering and polygon stipple.
+- O2: `re notes` lists draw states the renderer does not implement.
+- O2: depth values are read in 38 bits; a word with higher bits set no longer clamps to the far plane or to zero.
+- O2: fog uses the specification's factor, one more above 128.
+- O2: the X server's flat triangles are drawn.
+- O2: a GL triangle gives a sample exactly on an edge to a left or top edge.
+- O2: colour-index lines and triangles draw their own index, and a stippled rectangle clipped on the left keeps its pattern in place.
+- O2: drawing into one buffer of a double-buffered 12-bit colour-index window leaves the other alone.
+- O2: the interpreter draws flat and shaded triangles faster.
 
 ### Machines
 

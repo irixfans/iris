@@ -392,11 +392,16 @@ impl<'a> E<'a> {
     pub fn fog_rgb(&mut self, f: Value, fogc: [Value; 4], c: [Value; 4]) -> [Value; 4] {
         let f = self.b.ins().sshr_imm_s(f, 12);
         let f8 = self.clamp(f, 0, 255);
-        let c255 = self.c(255);
+        let above = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, f8, 128);
+        let ty = self.b.func.dfg.value_type(f8);
+        let above = self.b.ins().uextend(ty, above);
+        let f9 = self.b.ins().iadd(f8, above);
+        let half = self.c(128);
         let mix = |e: &mut Self, k: usize| {
             let d = e.b.ins().isub(c[k], fogc[k]);
-            let p = e.b.ins().imul(f8, d);
-            let q = e.b.ins().sdiv(p, c255);
+            let p = e.b.ins().imul(f9, d);
+            let p = e.b.ins().iadd(p, half);
+            let q = e.b.ins().sshr_imm_s(p, 8);
             let v = e.b.ins().iadd(fogc[k], q);
             e.clamp(v, 0, 255)
         };
@@ -563,14 +568,14 @@ impl<'a> E<'a> {
     pub fn pack(&mut self, [r, g, b, a]: [Value; 4]) -> Value {
         match self.out.nar {
             Nar::Byte332(_) => self.pack332(r, g, b),
-            Nar::Half(_) => {
+            Nar::Half(_) if self.out.ptype != 0 => {
                 let ab = self.abit(a);
                 let r = self.b.ins().ushr_imm_s(r, 3);
                 let g = self.b.ins().ushr_imm_s(g, 3);
                 let b = self.b.ins().ushr_imm_s(b, 3);
                 self.pack1555(ab, r, g, b)
             }
-            Nar::Word => self.pack_word([r, g, b, a]),
+            Nar::Word | Nar::Half(_) => self.pack_word([r, g, b, a]),
         }
     }
 
