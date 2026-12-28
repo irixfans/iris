@@ -7837,8 +7837,8 @@ mod tests {
         mem.set_word(VECTOR + 4, 0x1000_ffff);
         mem.set_word(VECTOR, 0x340b_0001);
         mem.set_word(VECTOR + 8, 0x340a_0001);
-        let cpu = crate::cpu::mips_exec::MipsCpu::new(exec);
-        cpu.signal(Signal::Reset(false, false));
+        let cpu = crate::mips_exec::MipsCpu::new(exec);
+        cpu.signal(Signal::ColdReset(false));
         cpu.start();
         std::thread::sleep(std::time::Duration::from_millis(100));
         cpu.stop();
