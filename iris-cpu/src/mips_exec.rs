@@ -12188,7 +12188,13 @@ impl<T: Tlb, C: CpuModel> iris_hostcall::PageAccess for HostMemory<'_, T, C> {
         debug_assert!(addr + data.len() as u64 <= page + iris_hostcall::PAGE);
         self.usable(page, true)?;
         for (i, &b) in data.iter().enumerate() {
-            if self.exec.write_data_impl::<true, 1, false>(Self::canon(addr + i as u64), b as u64) != EXEC_COMPLETE {
+            let at = Self::canon(addr + i as u64);
+            let done = if self.exec.big_endian() {
+                self.exec.write_data_impl::<true, 1, false>(at, b as u64)
+            } else {
+                self.exec.write_data_impl::<true, 1, true>(at, b as u64)
+            };
+            if done != EXEC_COMPLETE {
                 return Err(iris_hostcall::Fault { page, write: true });
             }
         }
