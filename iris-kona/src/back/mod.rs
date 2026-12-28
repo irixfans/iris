@@ -1534,6 +1534,7 @@ impl KonaBackend {
             return Reply::Done;
         }
         let x = &mut self.contexts.select(port.context()).x;
+        x.set_wide_ids(self.tables.lock().wide_ids());
         let Some(owed) = x.dma_write_words() else {
             x.pixel_unexpected();
             return Reply::Unclaimed;
@@ -1734,6 +1735,8 @@ impl KonaBackend {
                 }
                 let c = self.contexts.select(port.context());
                 let x = &mut c.x;
+                // Another context's layout or placement may have changed which IDs are 12-bit.
+                x.set_wide_ids(self.tables.lock().wide_ids());
                 if !x.command(selector, args) {
                     if x::fill::paints(selector) {
                         let surface = raster::surface(&mut self.tiles, &self.store, textport::COLOUR_WORD);
@@ -1811,7 +1814,9 @@ impl KonaBackend {
             Job::Data { grammar: Grammar::Kernel, selector: x::stipple::X_STORE_STIPPLE, words, .. } => self.contexts.select(port.context()).x.stipple.rows(words),
             Job::Data { grammar: Grammar::Kernel, selector: x::pixel::X_PIXEL_WRITE, words, .. } => {
                 let surface = raster::surface(&mut self.tiles, &self.store, textport::COLOUR_WORD);
-                self.contexts.select(port.context()).x.pixel_rows(&surface, words);
+                let x = &mut self.contexts.select(port.context()).x;
+                x.set_wide_ids(self.tables.lock().wide_ids());
+                x.pixel_rows(&surface, words);
             }
             Job::Data { grammar: Grammar::Kernel, selector: LOAD_CURSOR_IMAGE_BLOCK, args: &[at], words } => self.tables.lock().load_cursor(at, words),
             Job::Indirect { selector, value } => self.tables.lock().indirect(selector, value),
