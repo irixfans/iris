@@ -7717,6 +7717,27 @@ mod tests {
         assert!(be(&cpu));
     }
 
+    /// WR_ST can change the byte order in the middle of a run batch: nothing after the reset may run in the old order.
+    #[test]
+    fn a_running_cpu_fetches_in_the_new_order_right_after_a_cold_reset() {
+        use crate::traits::{Device, Signal};
+        let (exec, mem) = create_executor();
+        // At the reset vector, little-endian: `beq $0,$0,-1; ori $11,$0,1`. Read big-endian, the same words run into the
+        // third, `ori $10,$0,1`, which the little-endian program never reaches.
+        const VECTOR: u64 = 0x1fc0_0000;
+        mem.set_word(VECTOR + 4, 0x1000_ffff);
+        mem.set_word(VECTOR, 0x340b_0001);
+        mem.set_word(VECTOR + 8, 0x340a_0001);
+        let cpu = crate::cpu::mips_exec::MipsCpu::new(exec);
+        cpu.signal(Signal::Reset(false, false));
+        cpu.start();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        cpu.stop();
+        let core = unsafe { &*cpu.core_ptr() };
+        assert_eq!(core.read_gpr(11), 1, "the little-endian program ran");
+        assert_eq!(core.read_gpr(10), 0, "an instruction was fetched in the old byte order");
+    }
+
     // A little-endian image: byte `a` of the program's address space sits at
     // `a ^ 7` of the big-endian mock, the doubleword lane rule for a byte.
     const X: u64 = 0x1000;

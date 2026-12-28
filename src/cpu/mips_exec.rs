@@ -11724,8 +11724,11 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
                 {
                     macro_rules! run_batch {
                         ($step:ident $(::<$le:literal>)?) => {
+                            let order = guard.big_endian();
                             for _ in 0..1000 {
                                 let status = guard.$step$(::<$le>)?();
+                                // WR_ST re-reads the byte order: the next instruction needs the other interpreter
+                                if guard.big_endian() != order { break; }
                                 #[cfg(feature = "idle-pause")]
                                 idle_state.sample(&guard.core);
                                 match status {
