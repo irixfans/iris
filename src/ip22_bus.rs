@@ -231,6 +231,26 @@ fn apply_bank_plan(phys: &Physical, plan: &[(u32, Entry)]) {
     }
 }
 
+/// What the machine maps below lomem, read before any bank is placed there.
+struct LowMap(Vec<Entry>);
+// The entries point into `Physical`, which owns the table and outlives this.
+unsafe impl Send for LowMap {}
+
+impl LowMap {
+    fn of(phys: &Physical) -> Self {
+        LowMap((0..LOMEM_BASE >> SLOT_SHIFT).map(|slot| phys.entry_at((slot << SLOT_SHIFT) as u64)).collect())
+    }
+
+    /// Put back what a bank covered in the slots it has left.
+    fn restore(&self, phys: &Physical, left: &[u32], now: &[u32]) {
+        for &slot in left.iter().filter(|&s| !now.contains(s)) {
+            if let Some(&was) = self.0.get(slot as usize) {
+                phys.fill_slots(slot as u64, 1, was);
+            }
+        }
+    }
+}
+
 // Mystery Black Hole (64KB at 0x02080000)
 const MYSTERY_HOLE_BASE: u32 = 0x02080000;
 const MYSTERY_HOLE_END: u32  = 0x02090000;
@@ -250,6 +270,8 @@ struct RemapState {
     /// a bank parked out there has to be unmapped again when it moves — see
     /// `plan_bank_slots`.
     banks_outside_windows: Vec<u32>,
+    /// The fixed map a bank parked at 0 hides: the low-memory alias among it.
+    low: Option<LowMap>,
     /// IP28: the bank placement ppmem's window was last built for, so a
     /// MEMCFG write that moves nothing leaves the window alone.
     ppmem_last_placement: Option<([Option<BankPlacement>; 4], [usize; 4])>,
@@ -564,8 +586,12 @@ impl Ip22Bus {
         // is one entry per slot; apply it as runs of one target, and leave
         // a run alone that already answers as planned. See `plan_bank_slots`.
         let (plan, outside) = plan_bank_slots(phys, &bank_addrs, &st.banks_outside_windows);
-        st.banks_outside_windows = outside;
+        st.low.get_or_insert_with(|| LowMap::of(phys));
         apply_bank_plan(phys, &plan);
+        if let Some(low) = &st.low {
+            low.restore(phys, &st.banks_outside_windows, &outside);
+        }
+        st.banks_outside_windows = outside;
 
         // ppmem: the low-512KB alias of bank 0 (MC spec — the bottom 512KB
         // mirrors 0x08000000..0x0807ffff). Mapped as real pages rather than
@@ -658,6 +684,25 @@ mod ppmem_tests {
                 );
             }
         }
+    }
+
+    /// A bank parked at 0 covers the low-memory alias; moving it back must bring the alias back.
+    #[test]
+    fn a_bank_moved_off_zero_gives_the_low_alias_back() {
+        let phys = Physical::new((0..4).map(|_| RamBank::new(128)).collect());
+        phys.map_unmapped(0, LOMEM_BASE as u64);
+        phys.map_alias(ALIAS_BASE as u64, ALIAS_END as u64, LOMEM_BASE, "low-memory alias");
+        let alias = phys.entry_at(0);
+        let low = LowMap::of(&phys);
+        let mut outside = Vec::new();
+        for base in [0, LOMEM_BASE] {
+            let m = MemoryController::encode_memcfg_half(base, 128).unwrap();
+            let (plan, now) = plan_bank_slots(&phys, &[MemoryController::memcfg_bank_info(m, 128), None, None, None], &outside);
+            apply_bank_plan(&phys, &plan);
+            low.restore(&phys, &outside, &now);
+            outside = now;
+        }
+        assert!(entry_eq(phys.entry_at(0), alias));
     }
 
     #[test]
