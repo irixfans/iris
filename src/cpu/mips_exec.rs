@@ -12225,7 +12225,7 @@ impl<T: Tlb, C: CpuModel> iris_hostcall::PageAccess for HostMemory<'_, T, C> {
     fn read_page(&mut self, page: u64, buf: &mut [u8; iris_hostcall::PAGE as usize]) -> Result<(), iris_hostcall::Fault> {
         self.usable(page, false)?;
         for (i, chunk) in buf.chunks_exact_mut(8).enumerate() {
-            let v = self.exec.read_data_impl::<true, 8>(Self::canon(page + (i as u64) * 8))
+            let v = self.exec.read_data_impl::<true, 8, false>(Self::canon(page + (i as u64) * 8))
                 .map_err(|_| iris_hostcall::Fault { page, write: false })?;
             // The host buffer is guest bytes: this is the edge where a guest
             // word becomes bytes in guest (big-endian) order.
@@ -12239,7 +12239,13 @@ impl<T: Tlb, C: CpuModel> iris_hostcall::PageAccess for HostMemory<'_, T, C> {
         debug_assert!(addr + data.len() as u64 <= page + iris_hostcall::PAGE);
         self.usable(page, true)?;
         for (i, &b) in data.iter().enumerate() {
-            if self.exec.write_data_impl::<true, 1>(Self::canon(addr + i as u64), b as u64) != EXEC_COMPLETE {
+            let at = Self::canon(addr + i as u64);
+            let done = if self.exec.big_endian() {
+                self.exec.write_data_impl::<true, 1, false>(at, b as u64)
+            } else {
+                self.exec.write_data_impl::<true, 1, true>(at, b as u64)
+            };
+            if done != EXEC_COMPLETE {
                 return Err(iris_hostcall::Fault { page, write: true });
             }
         }
