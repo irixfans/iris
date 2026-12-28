@@ -411,6 +411,29 @@ fn a_placement_keeps_the_window_origin_and_the_clip_rectangle_apart() {
     assert_eq!((ds.origin, ds.clip), ([16, 10], Rect { x0: 16, y0: 10, x1: 80, y1: 74 }), "the clip moves with the origin");
 }
 
+/// An X fill over a window another context configured as 12-bit stores 12-bit components.
+#[test]
+fn an_x_fill_over_a_twelve_bit_window_stores_twelve_bits() {
+    use crate::back::store::layout::{wide, MAIN_COLOUR_WORD};
+    let (mut b, mut r) = (backend(), Rig::new());
+    r.x(&mut b, WINDOW_CLIP_SETUP, &[0, 0, 64, 64, 0, 0, 64, 64, 0, 5, 0]);
+    let layout = [0, 12, 0, 1, 0, 0, 32, 8, 32, 0];
+    r.send(&mut b, Job::Command { grammar: Grammar::Gl, selector: CONFIGURE_FRAME_BUFFER_LAYOUT, args: &layout, packed: 0, handled: false });
+    let (x, y) = (3, 1023 - 4);
+    b.store.write(x, y, crate::back::store::DID_PLANE, 5 << 2);
+    // The X server's context: a 24-bit RGB fill.
+    r.core.current = Some(1);
+    let gc = [0x56540, 0x42ae_9ffe, 0, 0x1ffe, 0xff_ffff, 0xff_ffff, 4, 3, 1, 6, 0, 0, 0];
+    r.x(&mut b, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &gc);
+    r.x(&mut b, FILL_BOXES_TWO_CORNERS, &[2 << 16 | 3, 5 << 16 | 7]);
+    b.drain();
+    let colour = x::gc::Gc::decode_for_fill(&gc).unwrap().foreground;
+    let want = [16, 8, 0].map(|s| wide::widen8((colour >> s) as u8));
+    // SAFETY: the pixel is inside the managed area.
+    let got = unsafe { wide::load_at(&b.store, MAIN_COLOUR_WORD as usize, 0, y as usize * b.store.width() as usize + x as usize) };
+    assert_eq!(got[..3], want);
+}
+
 /// An image whose rows follow the command as a data run draws once the
 /// run is in, the store's top row first.
 #[test]
