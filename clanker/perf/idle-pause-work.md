@@ -226,6 +226,10 @@ state), so PC+GPRs never repeats exactly — the old detector could not fire.
 It also matched a 3-instruction device poll seen during boot
 (`lbu/andi/bne -3` on a SCSI bit), which must keep executing.
 
+Since 2026-12-29 a cluster whose registers advance is refused again, by sampled
+(PC, `ra`) rather than batch hashes, which costs this loop many windows; see
+[idle-park-working-loops.md](idle-park-working-loops.md).
+
 The replacement samples the guest PC every 32 sample calls: the batch loop
 calls `sample` after each ten-instruction group, so that is about 320 guest
 instructions per record and ~10,000 per ring. `update` sorts the samples into

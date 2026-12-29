@@ -3383,11 +3383,12 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> MipsCpu<T, C> {
                         writeln!(writer, "  wake_irq by line: {}  by cpu: {}", lines.join(" "), cpus.join(" ")).unwrap();
                         let (seen, idle, parked) = crate::idle_park::smp_masks();
                         writeln!(writer, "  cpus: seen={seen:#06b} idle={idle:#06b} parked={parked:#06b}").unwrap();
-                        writeln!(writer, "  updates={} full={} largest={} distinct={}",
+                        writeln!(writer, "  updates={} full={} largest={} distinct={} progressing={}",
                             crate::idle_park::UPDATES.load(R),
                             crate::idle_park::WINDOW_FULL.load(R),
                             crate::idle_park::WINDOW_SAMPLES.load(R),
-                            crate::idle_park::WINDOW_DISTINCT.load(R)).unwrap();
+                            crate::idle_park::WINDOW_DISTINCT.load(R),
+                            crate::idle_park::PARK_PROGRESSING.load(R)).unwrap();
                         writeln!(writer, "  resets: irq={} ip={} im0={} ie0={} user={}",
                             crate::idle_park::RESET_IRQ.load(R),
                             crate::idle_park::RESET_IP.load(R),

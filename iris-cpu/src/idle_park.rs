@@ -45,6 +45,9 @@ const IDLE_STREAK: u32 = 1;
 /// count as idle: one batch's worth (1000 instructions, a sample every ~320),
 /// less one for a helper the idle loop calls from outside its own range.
 const RECENT_SAMPLES: usize = 3;
+/// Samples remembered for the progress test, two windows: a loop longer than
+/// one window is compared when it comes round again.
+const PROGRESS_RING: usize = 2 * PC_RING;
 /// Compiled batches between two probe runs of a stationary compiled loop
 /// that the last run did not find idle: a busy kernel loop with one exit
 /// loses one run ([`PROBE_RUN`] interpreted batches) in this many.
@@ -163,6 +166,8 @@ pub static PARK_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub static PARK_SLEEP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PARK_WAKE_IRQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PARK_WAKE_OTHER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Tests of an idle-looking window that found its loop's registers advancing.
+pub static PARK_PROGRESSING: AtomicU64 = AtomicU64::new(0);
 /// Parks a multiprocessor ended after one slice because another CPU was
 /// still running.
 pub static PARK_WAKE_PEER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -234,6 +239,12 @@ fn kick_peers(core: &MipsCore) {
     }
 }
 
+/// GPRs and HI/LO, less k0/k1, which every exception handler overwrites.
+fn register_hash(core: &MipsCore) -> u64 {
+    let gprs = core.gpr[1..26].iter().chain(&core.gpr[28..]);
+    gprs.chain([&core.hi, &core.lo]).fold(0, |h: u64, &v| (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95))
+}
+
 /// Detects kernel idle loops from a per-instruction PC sample ring.
 ///
 /// The previous detector hashed PC + GPRs at each 1000-instruction batch and
@@ -248,7 +259,8 @@ fn kick_peers(core: &MipsCore) {
 /// cluster dominates the ring. User-mode samples are tolerated in a minority
 /// (a syscall wake runs a few user instructions between kernel stretches) but
 /// a user-dominated ring is refused, so a user process spinning is never
-/// parked.
+/// parked. A cluster that came back to a PC with other registers is working
+/// (a copy or compare loop) and is not parked either.
 pub struct IdleParkState {
     pcs: [u64; PC_RING],
     pc_len: usize,
@@ -257,6 +269,16 @@ pub struct IdleParkState {
     sample_countdown: u32,
     /// Per-slot user-mode flag, parallel to `pcs`.
     user: [bool; PC_RING],
+    /// Recent samples as (PC, return address, register hash), and whether
+    /// that PC and caller had been seen with other registers: a loop doing
+    /// work, not an idle one.
+    seen: [(u64, u64, u64); PROGRESS_RING],
+    changed: [bool; PROGRESS_RING],
+    seen_pos: usize,
+    /// Where in the last stretch of [`SAMPLE_EVERY`] calls the sample fell,
+    /// and the generator that moves it (see [`IdleParkState::sample`]).
+    sample_at: u32,
+    jitter: u32,
     /// Consecutive batches whose dominant cluster was the same loop.
     streak: u32,
     /// Do not park again before `hot.cycles` reaches this value; set after a
@@ -344,6 +366,11 @@ impl IdleParkState {
             pc_pos: 0,
             sample_countdown: SAMPLE_EVERY,
             user: [false; PC_RING],
+            seen: [(u64::MAX, 0, 0); PROGRESS_RING],
+            changed: [false; PROGRESS_RING],
+            seen_pos: 0,
+            sample_at: SAMPLE_EVERY,
+            jitter: 0,
             streak: 0,
             idle: false,
             busy: false,
@@ -382,6 +409,7 @@ impl IdleParkState {
         self.pc_len = 0;
         self.pc_pos = 0;
         self.sample_countdown = SAMPLE_EVERY;
+        self.sample_at = SAMPLE_EVERY;
         self.streak = 0;
     }
 
@@ -395,7 +423,12 @@ impl IdleParkState {
         if self.sample_countdown != 0 {
             return;
         }
-        self.sample_countdown = SAMPLE_EVERY;
+        // One sample in each stretch of SAMPLE_EVERY calls, at a varying place:
+        // a fixed period only ever sees some PCs of some loop lengths.
+        self.jitter = self.jitter.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let at = (self.jitter >> 16) % SAMPLE_EVERY + 1;
+        self.sample_countdown = SAMPLE_EVERY - self.sample_at + at;
+        self.sample_at = at;
         let user = !matches!(core.get_privilege_mode(), crate::mips_core::PrivilegeMode::Kernel);
         self.pcs[self.pc_pos] = core.pc;
         self.ras[self.pc_pos] = core.gpr[31];
@@ -404,6 +437,20 @@ impl IdleParkState {
         if self.pc_len < PC_RING {
             self.pc_len += 1;
         }
+        let (ra, regs) = (core.gpr[31], register_hash(core));
+        self.changed[self.seen_pos] = self.seen.iter().any(|&(pc, from, r)| pc == core.pc && from == ra && r != regs);
+        self.seen[self.seen_pos] = (core.pc, ra, regs);
+        self.seen_pos = (self.seen_pos + 1) % PROGRESS_RING;
+    }
+
+    /// Whether a loop in `lo..=hi` came back to a PC, from the same caller,
+    /// with other registers.
+    fn progressing(&self, (lo, hi): (u64, u64)) -> bool {
+        let found = self.seen.iter().zip(&self.changed).any(|(&(pc, ..), &changed)| changed && (lo..=hi).contains(&pc));
+        if found {
+            PARK_PROGRESSING.fetch_add(1, Ordering::Relaxed);
+        }
+        found
     }
 
     /// Largest kernel cluster in the sample ring: `(samples, distinct_pcs,
@@ -471,7 +518,7 @@ impl IdleParkState {
             return None;
         }
         let (samples, distinct, users, (lo, hi)) = self.largest_cluster();
-        if users > PC_RING / 4 || samples < CLUSTER_MIN_SAMPLES || distinct < CLUSTER_MIN_DISTINCT {
+        if users > PC_RING / 4 || samples < CLUSTER_MIN_SAMPLES || distinct < CLUSTER_MIN_DISTINCT || self.progressing((lo, hi)) {
             return None;
         }
         let recent = (1..=RECENT_SAMPLES)
@@ -554,7 +601,7 @@ impl IdleParkState {
         }
         let range = self.stationary_range()?;
         let (pairs, n) = self.cluster_pairs(range);
-        if !pairs[..n].iter().all(|&p| self.knows(p)) {
+        if self.progressing(range) || !pairs[..n].iter().all(|&p| self.knows(p)) {
             return None;
         }
         let recent = (1..=RECENT_SAMPLES)
@@ -666,7 +713,8 @@ impl IdleParkState {
     /// Returns [`IdleDecision::None`] unless the CPU has stayed inside one
     /// long, narrow kernel code window for [`PC_RING`] samples (or a ring of
     /// compiled region exits matches a learned signature) with no interrupt
-    /// ready to deliver — that is a genuine idle loop. On a multiprocessor
+    /// ready to deliver, and its registers are not seen to advance — that is
+    /// a genuine idle loop. On a multiprocessor
     /// another CPU must also be idling in the same loop
     /// (`SHARED_LOOP_BYTES`). With interrupts enabled and a mask bit set
     /// the spin is safe to `park`; a pending-but-masked interrupt is paced
@@ -1363,6 +1411,101 @@ mod tests {
             matches!(drive(&mut st, &mut core, &pcs), IdleDecision::None),
             "an instruction-counted DELAY loop must not be parked"
         );
+    }
+
+    /// Sample `pcs` once each with `step` added to register `reg` before each
+    /// sample, then decide: a loop that is getting somewhere.
+    fn drive_working(st: &mut IdleParkState, core: &mut MipsCore, pcs: &[u64], reg: usize, step: u64) -> IdleDecision {
+        for &pc in pcs {
+            core.pc = pc;
+            core.gpr[reg] = core.gpr[reg].wrapping_add(step);
+            for _ in 0..SAMPLE_EVERY {
+                st.sample(core);
+            }
+        }
+        st.update(core)
+    }
+
+    /// Sixteen instructions, sampled round and round.
+    fn loop_pcs() -> Vec<u64> {
+        (0..PC_RING).map(|i| 0xffff_ffff_8021_0db4 + (i % 16) as u64 * 4).collect()
+    }
+
+    #[test]
+    fn update_declines_a_loop_that_advances_a_pointer() {
+        let mut core = kernel_idle();
+        let mut st = IdleParkState::ready();
+        assert!(matches!(drive_working(&mut st, &mut core, &loop_pcs(), 5, 4), IdleDecision::None));
+    }
+
+    #[test]
+    fn update_declines_a_loop_that_counts_down() {
+        let mut core = kernel_idle();
+        let mut st = IdleParkState::ready();
+        core.gpr[11] = 1 << 20;
+        assert!(matches!(drive_working(&mut st, &mut core, &loop_pcs(), 11, u64::MAX), IdleDecision::None));
+    }
+
+    /// A long loop need not repeat a PC within one window: the next one does.
+    #[test]
+    fn update_declines_a_long_loop_once_it_comes_round_changed() {
+        let mut core = kernel_idle();
+        let mut st = IdleParkState::ready();
+        let pcs = six_five_idle_pcs();
+        drive_working(&mut st, &mut core, &pcs, 2, 1);
+        assert!(matches!(drive_working(&mut st, &mut core, &pcs, 2, 1), IdleDecision::None));
+    }
+
+    #[test]
+    fn update_parks_a_short_loop_whose_registers_stay_put() {
+        let mut core = kernel_idle();
+        let mut st = IdleParkState::ready();
+        assert!(matches!(drive_working(&mut st, &mut core, &loop_pcs(), 5, 0), IdleDecision::Park));
+    }
+
+    /// Every exception handler leaves its own values in k0 and k1.
+    #[test]
+    fn update_parks_a_loop_where_only_k0_and_k1_change() {
+        for reg in [26, 27] {
+            let mut core = kernel_idle();
+            let mut st = IdleParkState::ready();
+            assert!(matches!(drive_working(&mut st, &mut core, &loop_pcs(), reg, 4), IdleDecision::Park));
+        }
+    }
+
+    /// One helper called from two places in the idle loop is not progress.
+    #[test]
+    fn a_learned_signature_with_two_callers_of_one_helper_parks() {
+        let mut core = kernel_idle();
+        let mut st = IdleParkState::ready();
+        let helper = 0xffff_ffff_8801_ba90u64;
+        let exits = [(helper, 0xffff_ffff_880d_af00u64), (helper, 0xffff_ffff_880d_af40u64)];
+        drive_exits(&mut st, &mut core, &exits);
+        assert!(st.wants_probe());
+        drive(&mut st, &mut core, &six_five_idle_pcs());
+        st.probe_done(true);
+        assert!(matches!(drive_exits(&mut st, &mut core, &exits), IdleDecision::Park));
+    }
+
+    /// The batch loop's cadence, a call each ten instructions: a counting loop
+    /// longer than a ring of samples must still be seen to come round.
+    #[test]
+    fn update_declines_counting_loops_that_a_fixed_period_never_compares() {
+        for len in [67u64, 89] {
+            let mut core = kernel_idle();
+            let mut st = IdleParkState::ready();
+            let (mut instr, mut parks) = (0u64, 0);
+            for _ in 0..200 {
+                for _ in 0..100 {
+                    core.pc = 0xffff_ffff_8021_0000 + (instr % len) * 4;
+                    core.gpr[11] = instr / len;
+                    st.sample(&core);
+                    instr += 10;
+                }
+                parks += matches!(st.update(&core), IdleDecision::Park) as u32;
+            }
+            assert!(parks < 10, "a {len}-instruction loop parked {parks} of 200 batches");
+        }
     }
 
     #[test]

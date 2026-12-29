@@ -24,6 +24,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 - On an Octane with a VPro, the PROM's menu comes back on the screen after a failed start ("Unable to boot; press any
   key to continue"): it had moved to the serial console, and the screen looked frozen.
 
+### Idle parking
+
+- `idle-pause` now declines most kernel loops that are doing work, such as NT's memory compare loop, which made a text-mode Setup file copy nine times slower. A loop that keeps its progress only in memory can still be parked.
+
 ### Video capture
 
 - Android: the IndyCam can show the device's camera (Video In source **camera**: 0 is the front camera, 1 the back),
