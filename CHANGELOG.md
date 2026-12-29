@@ -75,7 +75,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
-- wgpu raster uploads no longer grow their staging ring under load. A stalled upload faults the GPU after 30 seconds.
+- wgpu raster uploads no longer grow their staging ring under load. A stalled upload faults after 30 seconds on a GPU,
+  or five minutes on a software renderer.
 - The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
   a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
 - Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in

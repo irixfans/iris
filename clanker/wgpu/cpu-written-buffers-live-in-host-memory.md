@@ -28,8 +28,8 @@ took a running iris down with it.
   `Gpu::write_texture`, which go through the fixed ring (4 x 8 MiB host
   slots) and are copied ahead of the next `Gpu::submit`.
 - When the ring is full, submit any queued writes, then wait for a slot to
-  come back. After 30 seconds without a free slot, fault the device rather
-  than grow the ring.
+  come back. Fault the device after 30 seconds on hardware or five minutes
+  on a software renderer. The extra time lets cold shaders compile.
 - What the CPU writes once and the GPU reads once is a `HostBuffer`
   (`iris-display/src/wgpu/host.rs`): a Vulkan buffer from `ash` in HOST_VISIBLE |
   HOST_COHERENT, not DEVICE_LOCAL, preferably uncached; mapped for life;

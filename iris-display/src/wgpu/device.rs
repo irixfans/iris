@@ -153,6 +153,7 @@ pub struct Gpu {
     readback: Arc<Readback>,
     /// Writes waiting for the next submission (`write`).
     uploads: Mutex<Uploads>,
+    upload_wait: Duration,
     /// Held shared across each queue submission by every `Gpu` on the device,
     /// and exclusively by whatever must see the queue still (`quiet_submits`).
     submit_gate: Arc<RwLock<()>>,
@@ -266,7 +267,6 @@ struct UploadSlot {
 // One slot holds a full raster batch; larger writes are split across slots.
 const UPLOAD_SLOTS: usize = 4;
 const UPLOAD_SLOT_BYTES: u64 = 8 << 20;
-const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 
 // SAFETY: the mapping is plain memory, reached only under the uploads lock.
 unsafe impl Send for UploadSlot {}
@@ -609,7 +609,8 @@ impl Gpu {
             host_import,
         };
         let uploads = Mutex::new(Uploads::new());
-        Ok(Arc::new(Gpu { _teardown_begin: TeardownBegin, _teardown_end: TeardownEnd, instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, submit_gate: Arc::default(), #[cfg(test)] host_visible_calls: Default::default(), #[cfg(test)] barriers_recorded: Default::default() }))
+        let upload_wait = upload_wait_limit(&info);
+        Ok(Arc::new(Gpu { _teardown_begin: TeardownBegin, _teardown_end: TeardownEnd, instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, upload_wait, submit_gate: Arc::default(), #[cfg(test)] host_visible_calls: Default::default(), #[cfg(test)] barriers_recorded: Default::default() }))
     }
 
     /// The first asynchronous error, if any. Kernels that misbehave are
@@ -673,6 +674,7 @@ impl Gpu {
             failure: Arc::clone(&self.failure),
             readback: Arc::clone(&self.readback),
             uploads: Mutex::new(Uploads::new()),
+            upload_wait: self.upload_wait,
             submit_gate: Arc::clone(&self.submit_gate),
             #[cfg(test)]
             host_visible_calls: Default::default(),
@@ -807,7 +809,7 @@ impl Gpu {
     pub fn write(&self, target: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         let mut u = self.uploads.lock();
         for (i, piece) in bytes.chunks(UPLOAD_SLOT_BYTES as usize).enumerate() {
-            let Some((slot, at)) = u.reserve(self, piece.len() as u64, UPLOAD_WAIT) else { return };
+            let Some((slot, at)) = u.reserve(self, piece.len() as u64, self.upload_wait) else { return };
             let buffer = u.slots[slot].buffer.clone();
             u.slots[slot].store(at, piece);
             u.encoder(&self.device).copy_buffer_to_buffer(&buffer, at, target, offset + i as u64 * UPLOAD_SLOT_BYTES, piece.len() as u64);
@@ -824,7 +826,7 @@ impl Gpu {
         let mut y0 = 0;
         while y0 < height {
             let n = per_piece.min(height - y0);
-            let Some((slot, at)) = u.reserve(self, n as u64 * pitch, UPLOAD_WAIT) else { return };
+            let Some((slot, at)) = u.reserve(self, n as u64 * pitch, self.upload_wait) else { return };
             let buffer = u.slots[slot].buffer.clone();
             for r in 0..n as usize {
                 let src = &rows[(y0 as usize + r) * stride..][..width as usize];
@@ -1077,6 +1079,11 @@ fn is_software(info: &wgpu::AdapterInfo) -> bool {
     }
 }
 
+fn upload_wait_limit(info: &wgpu::AdapterInfo) -> Duration {
+    // A software driver can compile a shader on its first draw, ahead of this upload.
+    Duration::from_secs(if is_software(info) { 300 } else { 30 })
+}
+
 /// Refuse a software adapter unless `software`: the GPU path would run on
 /// the host CPU, which `raster = "cpu"` does without the GPU layer.
 fn refuse_software(info: &wgpu::AdapterInfo, software: bool) -> Result<(), String> {
@@ -1212,7 +1219,7 @@ pub(crate) mod import_tests {
         let ready = Arc::clone(&uploads.slots[0].ready);
         gpu.on_done(move || ready.store(true, Ordering::Release));
 
-        assert_eq!(uploads.reserve(&gpu, 4, UPLOAD_WAIT), Some((0, 0)));
+        assert_eq!(uploads.reserve(&gpu, 4, gpu.upload_wait), Some((0, 0)));
         assert_eq!(uploads.slots.len(), UPLOAD_SLOTS);
     }
 
@@ -1462,6 +1469,13 @@ mod policy_tests {
 
     fn info(name: &str, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan) }
+    }
+
+    #[test]
+    fn software_adapters_get_a_longer_upload_wait() {
+        assert_eq!(upload_wait_limit(&info("llvmpipe", wgpu::DeviceType::Cpu)), Duration::from_secs(300));
+        assert_eq!(upload_wait_limit(&info("Microsoft Basic Render Driver", wgpu::DeviceType::Other)), Duration::from_secs(300));
+        assert_eq!(upload_wait_limit(&info("NVIDIA RTX 4090", wgpu::DeviceType::DiscreteGpu)), Duration::from_secs(30));
     }
 
     #[test]
