@@ -27,9 +27,9 @@ took a running iris down with it.
 - Never `Queue::write_buffer`/`write_texture`. Use `Gpu::write` and
   `Gpu::write_texture`, which go through the fixed ring (4 x 8 MiB host
   slots) and are copied ahead of the next `Gpu::submit`.
-- In the ring, a slot full of unsubmitted writes is submitted, not
-  replaced. It grows only when every slot is in flight from earlier
-  submissions. Within one large write it waits instead.
+- When the ring is full, submit any queued writes, then wait for a slot to
+  come back. After 30 seconds without a free slot, fault the device rather
+  than grow the ring.
 - What the CPU writes once and the GPU reads once is a `HostBuffer`
   (`iris-display/src/wgpu/host.rs`): a Vulkan buffer from `ash` in HOST_VISIBLE |
   HOST_COHERENT, not DEVICE_LOCAL, preferably uncached; mapped for life;
