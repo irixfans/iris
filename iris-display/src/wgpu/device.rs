@@ -233,7 +233,7 @@ struct Readback {
 /// Writes queued by `Gpu::write` and `Gpu::write_texture`: copies out of a
 /// ring of staging buffers, recorded into one encoder that the next
 /// `Gpu::submit` sends ahead of its own work. The ring is made on the first
-/// write, and a writer that finds every slot in flight adds one for good.
+/// write and keeps the same slots for its lifetime.
 struct Uploads {
     slots: Vec<UploadSlot>,
     /// The slot being written.
@@ -263,13 +263,10 @@ struct UploadSlot {
     ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// The ring: its first slots and their size. A batch's worst case is
-/// about 6 MiB (4096 records of 352 bytes, the boxes, 1024 state slots and
-/// the 4 MiB blit stage), so one slot holds a batch; four let four
-/// submissions be in flight before the ring grows. A larger write (a
-/// mirror upload) is split over slots.
+// One slot holds a full raster batch; larger writes are split across slots.
 const UPLOAD_SLOTS: usize = 4;
 const UPLOAD_SLOT_BYTES: u64 = 8 << 20;
+const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 
 // SAFETY: the mapping is plain memory, reached only under the uploads lock.
 unsafe impl Send for UploadSlot {}
@@ -328,21 +325,15 @@ impl Uploads {
         Uploads { slots: Vec::new(), cur: 0, encoder: None, trailer: None }
     }
 
-    /// Room for `len` bytes (at most a slot): the slot and offset to write
-    /// at. Moves to the next slot when the current one is full, and waits
-    /// for it when it is still in flight.
-    /// `bulk`: this write has already submitted part of itself, so slots
-    /// in flight are its own and coming back; wait for one rather than
-    /// grow the ring for a one-off large upload.
-    /// None once the device has failed: its slots never come back.
-    fn reserve(&mut self, gpu: &Gpu, len: u64, bulk: &mut bool) -> Option<(usize, u64)> {
+    /// Return the slot and offset for `len` bytes, or None if the device has failed.
+    fn reserve(&mut self, gpu: &Gpu, len: u64, timeout: Duration) -> Option<(usize, u64)> {
         assert!(len <= UPLOAD_SLOT_BYTES, "an upload piece larger than a slot");
-        if self.slots.is_empty() {
-            self.slots.extend((0..UPLOAD_SLOTS).map(|i| UploadSlot::new(&gpu.device, i)));
-        }
         loop {
-            if gpu.check().is_err() {
+            if gpu.failure.failed.load(Ordering::Acquire) {
                 return None;
+            }
+            if self.slots.is_empty() {
+                self.slots.extend((0..UPLOAD_SLOTS).map(|i| UploadSlot::new(&gpu.device, i)));
             }
             for s in &mut self.slots {
                 if !s.mapped && s.ready.swap(false, std::sync::atomic::Ordering::Acquire) {
@@ -358,25 +349,18 @@ impl Uploads {
                 s.used = true;
                 return Some((self.cur, at));
             }
-            // The current slot is full or in flight: a mapped slot nothing
-            // was written to yet; else send the writes queued so far, which
-            // frees their slots once done; else, every slot being in flight,
-            // wait for one within a large write, or add one for good.
             let n = self.slots.len();
             if let Some(k) = (1..n).map(|d| (self.cur + d) % n).find(|&k| self.slots[k].mapped && !self.slots[k].used) {
                 self.cur = k;
             } else if self.slots.iter().any(|s| s.used) {
                 gpu.submit_locked(self, None, false);
-                *bulk = true;
-            } else if *bulk {
-                if let Err(e) = wait_for(&gpu.device, None) {
-                    gpu.fail(&format!("wait for an upload slot: {e}"));
+            } else {
+                // A slot can come back while newer submissions are still running.
+                let ready_or_failed = || gpu.failure.failed.load(Ordering::Acquire) || self.slots.iter().any(|s| s.ready.load(Ordering::Acquire));
+                if !poll_until(timeout, || gpu.poll(), ready_or_failed) {
+                    gpu.fail("wait for an upload slot: timed out");
                     return None;
                 }
-            } else {
-                self.slots.push(UploadSlot::new(&gpu.device, n));
-                self.cur = n;
-                log::info!("wgpu: upload ring grown to {} slots of {} MiB", n + 1, UPLOAD_SLOT_BYTES >> 20);
             }
         }
     }
@@ -822,9 +806,8 @@ impl Gpu {
     /// stop mapping, and every call that returns a result reports the failure.
     pub fn write(&self, target: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         let mut u = self.uploads.lock();
-        let mut bulk = false;
         for (i, piece) in bytes.chunks(UPLOAD_SLOT_BYTES as usize).enumerate() {
-            let Some((slot, at)) = u.reserve(self, piece.len() as u64, &mut bulk) else { return };
+            let Some((slot, at)) = u.reserve(self, piece.len() as u64, UPLOAD_WAIT) else { return };
             let buffer = u.slots[slot].buffer.clone();
             u.slots[slot].store(at, piece);
             u.encoder(&self.device).copy_buffer_to_buffer(&buffer, at, target, offset + i as u64 * UPLOAD_SLOT_BYTES, piece.len() as u64);
@@ -838,11 +821,10 @@ impl Gpu {
         let pitch = (4 * width as u64).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64);
         let per_piece = (UPLOAD_SLOT_BYTES / pitch).max(1) as u32;
         let mut u = self.uploads.lock();
-        let mut bulk = false;
         let mut y0 = 0;
         while y0 < height {
             let n = per_piece.min(height - y0);
-            let Some((slot, at)) = u.reserve(self, n as u64 * pitch, &mut bulk) else { return };
+            let Some((slot, at)) = u.reserve(self, n as u64 * pitch, UPLOAD_WAIT) else { return };
             let buffer = u.slots[slot].buffer.clone();
             for r in 0..n as usize {
                 let src = &rows[(y0 as usize + r) * stride..][..width as usize];
@@ -1212,6 +1194,37 @@ pub(crate) mod import_tests {
         assert_eq!(gpu.read_vec(&dst, &[(0, 64)]).unwrap(), bytes);
         gpu.check().unwrap();
         assert_eq!(gpu.host_visible_submits(), 1);
+    }
+
+    fn mark_upload_slots_in_flight(gpu: &Gpu, uploads: &mut Uploads) {
+        uploads.reserve(gpu, 4, Duration::ZERO).unwrap();
+        for slot in &mut uploads.slots {
+            slot.used = false;
+            slot.mapped = false;
+        }
+    }
+
+    #[test]
+    fn a_full_upload_ring_reuses_a_slot_instead_of_growing() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let mut uploads = gpu.uploads.lock();
+        mark_upload_slots_in_flight(&gpu, &mut uploads);
+        let ready = Arc::clone(&uploads.slots[0].ready);
+        gpu.on_done(move || ready.store(true, Ordering::Release));
+
+        assert_eq!(uploads.reserve(&gpu, 4, UPLOAD_WAIT), Some((0, 0)));
+        assert_eq!(uploads.slots.len(), UPLOAD_SLOTS);
+    }
+
+    #[test]
+    fn a_stalled_upload_ring_faults_without_growing() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let mut uploads = gpu.uploads.lock();
+        mark_upload_slots_in_flight(&gpu, &mut uploads);
+
+        assert_eq!(uploads.reserve(&gpu, 4, Duration::ZERO), None);
+        assert_eq!(gpu.check().unwrap_err(), "wait for an upload slot: timed out");
+        assert_eq!(uploads.slots.len(), UPLOAD_SLOTS);
     }
 
     /// A timed wait returns once the submission is done, with its callbacks run, a wait on nothing in flight returns at once, and a failed device is reported.
