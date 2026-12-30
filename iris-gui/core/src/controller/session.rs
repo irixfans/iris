@@ -232,8 +232,6 @@ pub struct SessionController {
     live_discs: std::collections::HashMap<u8, Option<String>>,
     /// A stop was asked for and the worker has not reported it done.
     stopping: bool,
-    /// Suspends sent and not yet answered.
-    suspends: u32,
     /// IRIX powered off: stop the machine at this time (a short pause, so
     /// the last screen stays a moment).
     stop_at: Option<std::time::Instant>,
@@ -294,7 +292,6 @@ impl SessionController {
             syncing: None,
             live_discs: Default::default(),
             stopping: false,
-            suspends: 0,
             stop_at: None,
             follower: None,
             starting: false,
@@ -672,14 +669,9 @@ impl SessionController {
                     self.emu.status.clear_worker_fields();
                     self.starting = false;
                     self.stopping = false;
-                    self.suspends = 0;
                     self.live_discs.clear();
                     self.events.push(SessionEvent::Stopped);
                     fx.push(Effect::Toast(t!("toast-emulator-stopped")));
-                }
-                Evt::SuspendFailed => {
-                    self.suspends = self.suspends.saturating_sub(1);
-                    self.stopping = self.suspends > 0;
                 }
                 Evt::PowerOff => fx.push(Effect::Toast(t!("toast-guest-powered-off"))),
                 Evt::StateSaved(n) => {
@@ -845,18 +837,6 @@ impl SessionController {
     /// A stop was asked for and has not finished.
     pub(crate) fn stopping(&self) -> bool {
         self.stopping
-    }
-
-    /// A running machine is being suspended, or its disks folded: the mobile apps
-    /// keep their background time until this ends.
-    pub fn suspending(&self) -> bool {
-        self.is_running() && (self.stopping || self.syncing.is_some())
-    }
-
-    pub(crate) fn suspend(&mut self, name: String, cfg: MachineConfig) {
-        self.send(Cmd::Suspend(name, Box::new(cfg)));
-        self.suspends += 1;
-        self.stopping = true;
     }
 
     /// A stop was sent another way (a forced Power Off).

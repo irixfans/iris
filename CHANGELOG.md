@@ -27,10 +27,6 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
-- The monitor's `screen info` and `screen list` show each screen's refresh rate. All graphics boards; the O2
-  and InfiniteReality showed it nowhere before.
-- The monitor's `screen` commands and VNC reach a second screen (`screen list`, `screen 1 shot x.png`; with `--vnc`,
-  screen 1 is served on the next port). Indy and Indigo2 with two graphics boards, dual-head Octane, Origin and Onyx.
 - VNC: a viewer that disconnects in the middle of a click no longer leaves the mouse button held down. All machines.
 - The serial ports implement local loopback (WR14 bit 4), so a driver or diagnostic that tests the SCC gets its
   characters back instead of sending them to the host. Indy and Indigo2.
@@ -155,8 +151,6 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Front ends
 
-- iPad and Android: a machine whose state cannot be saved when the app leaves the screen keeps running, and the reason is
-  shown. It was stopped and the session lost.
 - A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
   Resume); it used to start cold, with its disks as after a power cut. The guest is kept still from the save to the stop:
   it could run on for a moment and write to a disk the saved state then no longer matched. A resumed state is deleted,
@@ -276,8 +270,6 @@ hashes are given where a change is easiest to understand by reading the commit.
   machine instead of freezing a board in a large upload, or every board when the window is resized.
 - With `[graphics] raster = "wgpu"`, a machine opens one GPU device for all the boards that draw on the GPU, instead of
   one for each IMPACT and VPro.
-- When the `iris` window loses a GPU that no board draws on, its title says that the picture has stopped and the machine
-  keeps running.
 - The last drawing of a burst no longer stays off a Newport screen until the guest draws again. Indy and Indigo2.
 - Newport no longer decodes the video timings on every refresh, and with `raster = "wgpu"` a mouse move no longer
   rebuilds the window-ID table. Indy and Indigo2.

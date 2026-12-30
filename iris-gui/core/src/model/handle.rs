@@ -81,8 +81,6 @@ pub enum Cmd {
 pub enum Evt {
     Started,
     Stopped,
-    /// A suspend could not save the state; the machine was left as it was.
-    SuspendFailed,
     PowerOff,
     StateSaved(String),
     StateRestored(String),
@@ -610,8 +608,6 @@ fn worker_loop(
     // Live rates: sum every CPU's cycle deltas and use CPU 0's fast-clock
     // counter over the wall-clock window. `None` until a machine is up.
     let mut meter: Option<RateMeter> = None;
-    // A failed suspend left its note: see `clear_cut_note`.
-    let mut cut_note = false;
     let mut lights = LightSampler::default();
     // The last MIPS and Hz, carried between rate windows.
     let mut rates = (0.0f32, 0.0f32);
@@ -680,7 +676,6 @@ fn worker_loop(
                 continue;
             }
             Ok(Cmd::Start(cfg, state)) => {
-                cut_note = false;
                 if machine.is_some() {
                     let _ = evt_tx.send(Evt::StartFailed(t!("emu-already-running")));
                     continue;
@@ -888,9 +883,8 @@ fn worker_loop(
                     meter = None;
                     // Always report the machine as stopped so the user regains
                     // control, even if the stop failed or had to be abandoned.
-                    match stop_machine_timed(m, vnc_server.take(), &abandoned_machine) {
-                        Ok(()) => clear_cut_note(&mut cut_note),
-                        Err(msg) => { let _ = evt_tx.send(Evt::Error(msg)); }
+                    if let Err(msg) = stop_machine_timed(m, vnc_server.take(), &abandoned_machine) {
+                        let _ = evt_tx.send(Evt::Error(msg));
                     }
                     let _ = evt_tx.send(Evt::Stopped);
                 } else {
@@ -919,7 +913,6 @@ fn worker_loop(
                             continue;
                         }
                     };
-                    clear_cut_note(&mut cut_note);
                     synced = match m.sync_chd_disks(
                         None,
                         &mut |disk, total, fraction| {
@@ -1027,10 +1020,7 @@ fn worker_loop(
                 let shot = std::env::temp_dir().join(format!("iris-state-{}.png", std::process::id()));
                 let have_shot = save_picture(&frame_sink, &shot);
                 let here = std::path::Path::new("");
-                // Not a guest that has switched itself off: no session is left to keep.
-                let was_up = m.status().state != iris::machine_state::GuestState::Halted;
                 if suspend.is_some() {
-                    cut_note = false;
                     // Before the guest stops: from then on it is cut off.
                     if let Err(e) = state_disks::begin(here) {
                         log::warn!("no note that the machine is being suspended: {e}");
@@ -1046,8 +1036,7 @@ fn worker_loop(
                         m.stop();
                     }
                     let r = m.save_snapshot(&name);
-                    // A suspend that could not save keeps the machine, so it runs on too.
-                    if was_running && (suspend.is_none() || r.is_err()) {
+                    if was_running && suspend.is_none() {
                         if let Err(e) = m.start_guest() {
                             eprintln!("iris-gui: resume after save: {e}");
                         }
@@ -1055,7 +1044,6 @@ fn worker_loop(
                     r
                 }));
                 let saved = matches!(result, Ok(Ok(())));
-                let unsaved = was_up && matches!(result, Ok(Err(_)));
                 match result {
                     Ok(Ok(())) => {
                         if have_shot {
@@ -1074,22 +1062,7 @@ fn worker_loop(
                 // Suspending: stop as a Stop does, with the guest still
                 // stopped from the save.
                 if let Some(cfg) = suspend {
-                    if unsaved {
-                        // Stopping it would lose the session. A note stays, so that the next
-                        // start asks if the app is ended while the machine runs on.
-                        let _ = std::fs::remove_dir_all(here.join("saves").join(&name));
-                        let noted = state_disks::begin(here);
-                        cut_note = true;
-                        // The guest runs on, and may need the room on a full disk.
-                        if let Err(e) = iris::ci::collect_garbage() {
-                            log::warn!("clearing the unsaved state: {e}");
-                        }
-                        // On a full disk the note may fit only now.
-                        if let Err(e) = noted.or_else(|_| state_disks::begin(here)) {
-                            log::warn!("no note that the suspend failed: {e}");
-                        }
-                        let _ = evt_tx.send(Evt::SuspendFailed);
-                    } else if let Some(m) = machine.take() {
+                    if let Some(m) = machine.take() {
                         save_picture(&frame_sink, std::path::Path::new(LAST_SCREEN));
                         *ps2_slot.lock() = None;
                         *host_slot.lock() = None;
@@ -1271,20 +1244,11 @@ fn worker_loop(
                     // Bounded so a wedged guest can't hang app exit (Drop joins
                     // this thread). If the stop is abandoned, the process is
                     // exiting anyway and the OS reclaims everything.
-                    if stop_machine_timed(m, vnc_server.take(), &abandoned_machine).is_ok() {
-                        clear_cut_note(&mut cut_note);
-                    }
+                    let _ = stop_machine_timed(m, vnc_server.take(), &abandoned_machine);
                 }
                 return;
             }
         }
-    }
-}
-
-/// A normal stop ends what a failed suspend's note guards against.
-fn clear_cut_note(cut_note: &mut bool) {
-    if std::mem::take(cut_note) {
-        let _ = std::fs::remove_dir_all(std::path::Path::new("saves").join(state_disks::SUSPENDED));
     }
 }
 

@@ -235,7 +235,7 @@ pub fn tick() {
     let fx = with(|s| {
         s.wake.ticked();
         let fx = s.app.tick();
-        crate::host::tick(s.app.session().suspending());
+        crate::host::tick(s.app.session().is_running());
         // Follow mode unless the guest has the pointer: capture is a moment
         // the keys bar's button begins (`toggle_capture`), not a standing
         // choice, since a finger cannot be captured.

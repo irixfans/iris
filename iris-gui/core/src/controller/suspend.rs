@@ -25,11 +25,6 @@ impl AppController {
         self.prefs().machine_dir(machine).is_ok_and(|d| state_disks::suspended(&d))
     }
 
-    /// Whether `machine` has a whole state, to offer to resume it.
-    pub fn can_resume(&self, machine: &str) -> bool {
-        self.prefs().machine_dir(machine).is_ok_and(|d| state_disks::suspended(&d) && !state_disks::cut(&d))
-    }
-
     /// Whether the selected machine is stopped and will resume.
     pub fn suspended(&self) -> bool {
         !self.session().is_running() && self.selected().is_some_and(|m| self.is_suspended(m))

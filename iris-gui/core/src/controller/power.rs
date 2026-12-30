@@ -118,7 +118,8 @@ impl AppController {
             SessionAction::Suspend(name) => match plain_state_name(&name) {
                 Some(name) => {
                     let cfg = self.session().started_config().unwrap_or(self.config()).clone();
-                    self.session_mut().suspend(name, cfg);
+                    self.session_mut().send(Cmd::Suspend(name, Box::new(cfg)));
+                    self.session_mut().mark_stopping();
                 }
                 None => fx.push(Effect::Toast(t!("session-state-name-invalid"))),
             },
