@@ -1505,6 +1505,12 @@ pub fn set_bind_group(pass: &mut wgpu::ComputePass<'_>, index: u32, group: &wgpu
 mod policy_tests {
     use super::*;
 
+    /// Listing adapters races another test's device open, as `OPENING` says.
+    fn all_adapters() -> Vec<wgpu::Adapter> {
+        let _opening = OPENING.lock();
+        pollster::block_on(shared_instance(wgpu::Backends::all(), None).enumerate_adapters(wgpu::Backends::all()))
+    }
+
     fn info(name: &str, device_type: wgpu::DeviceType) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo { name: name.into(), ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan) }
     }
@@ -1564,7 +1570,7 @@ mod policy_tests {
         if !std::env::var("SGI_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("software")) {
             return eprintln!("skipped: SGI_GPU=software is not set");
         }
-        let adapters = pollster::block_on(shared_instance(wgpu::Backends::all(), None).enumerate_adapters(wgpu::Backends::all()));
+        let adapters = all_adapters();
         if adapters.is_empty() || !adapters.iter().all(|a| is_software(&a.get_info())) {
             return eprintln!("skipped: the host has no adapter, or a hardware one");
         }
@@ -1588,7 +1594,7 @@ mod policy_tests {
         if std::env::var_os("SGI_GPU").is_some() {
             return eprintln!("skipped: SGI_GPU is set");
         }
-        let adapters = pollster::block_on(shared_instance(wgpu::Backends::all(), None).enumerate_adapters(wgpu::Backends::all()));
+        let adapters = all_adapters();
         if adapters.is_empty() || !adapters.iter().all(|a| is_software(&a.get_info())) {
             return eprintln!("skipped: the host has no adapter, or a hardware one");
         }
