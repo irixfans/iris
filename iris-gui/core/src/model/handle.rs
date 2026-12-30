@@ -53,10 +53,10 @@ pub enum Cmd {
     /// level (no machine) — only valid while stopped. `chd` picks the `.diff.chd`
     /// vs raw `.overlay` path. A CHD commit streams `SyncProgress`/`SyncDone`
     /// (it recompresses); a raw commit ends with `CowDone`.
-    CowCommit { base: String, chd_diff: Option<std::path::PathBuf> },
+    CowCommit { base: String, chd: bool },
     /// Discard a single disk's COW overlay ("roll back") — delete the
     /// `.diff.chd` / `.overlay`. File-level; only valid while stopped.
-    CowReset { base: String, chd_diff: Option<std::path::PathBuf> },
+    CowReset { base: String, chd: bool },
     /// Load a disc image into a CD-ROM device (live hot-swap).
     /// Valid only while running. The path is loaded as the active disc.
     LoadDisc { id: u8, path: String, remount: bool },
@@ -75,7 +75,7 @@ pub enum Cmd {
 
 // Command completions come from the worker; Status arrives on its periodic
 // tick. PowerOff is reserved and has no producer; the GUI detects a guest
-// shutdown through Status::guest_power_off.
+// shutdown through Status::cpu_stopped.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum Evt {
@@ -139,11 +139,11 @@ pub struct Status {
     /// PROM after an IRIX `halt` (0 MIPS). When set, the guest has shut down and
     /// stopping the machine can't corrupt a disk — see [`crate::model::safe_stop`].
     pub cpu_halted: bool,
-    /// The CPU thread is not running: a power-off or a monitor `stop`, not mere
-    /// 0-MIPS idle. A guest power-off is `guest_power_off`.
+    /// The CPU thread has actually stopped — a soft power-off called
+    /// `Machine::stop`. Unlike `cpu_halted` this is NOT set by mere 0-MIPS idle
+    /// (PROM prompt, idle desktop), so it's the precise "the machine powered
+    /// off" signal the framebuffer overlay uses.
     pub cpu_stopped: bool,
-    /// The guest powered itself off; whether its disks then flushed.
-    pub guest_power_off: Option<bool>,
     /// At least one attached CHD has diff-borne changes pending a fold-back into
     /// its base on a clean shutdown — drives the "Synchronizing disks" step.
     pub chd_sync_pending: bool,
@@ -227,7 +227,6 @@ impl Status {
         self.dirty_cow = s.dirty_cow;
         self.cpu_halted = s.cpu_halted;
         self.cpu_stopped = s.cpu_stopped;
-        self.guest_power_off = s.guest_power_off;
         self.chd_sync_pending = s.chd_sync_pending;
         self.net_frames = s.net_frames;
         self.net_guest_ip = s.net_guest_ip;
@@ -427,7 +426,6 @@ impl EmulatorHandle {
                     // Clear a stale stop from the previous run so the new boot
                     // isn't dimmed before the first status tick lands.
                     self.status.cpu_stopped = false;
-                    self.status.guest_power_off = None;
                     // Fresh machine → fresh NAT counter (starts at 0); reset our
                     // tracking so the indicator starts red and only greens on
                     // this run's first observed NAT traffic.
@@ -594,52 +592,6 @@ impl Events {
     }
 }
 
-/// Fold the CHD diff at `diff` into `base`, unless another iris has it open.
-fn fold_diff(base: &str, diff: &std::path::Path, mut progress: impl FnMut(f32)) -> std::io::Result<()> {
-    let _lock = iris::cow_disk::lock_overlay(diff)?;
-    iris::chd_disk::flatten_diff(std::path::Path::new(base), diff, &mut progress, &|| false)
-}
-
-/// Delete the writes kept beside `base`, or in its CHD diff, unless another iris has them open.
-fn discard_overlay(base: &str, chd_diff: Option<std::path::PathBuf>) -> std::io::Result<()> {
-    let raw = chd_diff.is_none();
-    let target = chd_diff.unwrap_or_else(|| format!("{base}.overlay").into());
-    let _lock = iris::cow_disk::lock_overlay(&target)?;
-    if raw {
-        let _ = std::fs::remove_file(format!("{base}.overlay.dirty"));
-    }
-    match std::fs::remove_file(&target) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn an_overlay_another_iris_holds_is_neither_rolled_back_nor_committed() {
-    let dir = std::env::temp_dir().join(format!("iris-gui-held-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let base = dir.join("disk").to_str().unwrap().to_string();
-    let (diff, overlay) = (dir.join("writes.chd"), dir.join("disk.overlay"));
-    // A lock belongs to an open file, so this one is as good as another process's.
-    let hold = |of: &std::path::Path| {
-        std::fs::write(of, b"writes").unwrap();
-        let f = std::fs::File::create(format!("{}.lock", of.display())).unwrap();
-        f.try_lock().unwrap();
-        f
-    };
-    let _held = (hold(&diff), hold(&overlay));
-    for refused in [
-        fold_diff(&base, &diff, |_| {}),
-        discard_overlay(&base, Some(diff.clone())),
-        discard_overlay(&base, None),
-    ] {
-        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
-    }
-    assert!(diff.exists() && overlay.exists());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 fn worker_loop(
     evt_tx: Events,
     frame_sink: FrameSink,
@@ -700,11 +652,11 @@ fn worker_loop(
                     rates = r;
                 }
                 let (mips, kernel_hz) = rates;
-                // Zero throughput can also mean an idle or halted guest; keep
+                // A stopped CPU thread can signal guest power-off. Zero
+                // throughput can also mean an idle or halted guest; keep
                 // that separate from the actual thread lifecycle.
                 let cpu_stopped = machine.as_ref().map_or(true, |m| !m.cpu_is_running());
                 let cpu_halted = cpu_stopped || mips == 0.0;
-                let guest_power_off = machine.as_ref().and_then(|m| m.guest_power_off()).map(|p| p.flushed);
                 let chd_sync_pending = machine.as_ref().map_or(false, |m| m.pending_chd_sync_count() > 0);
                 let net_frames = machine.as_ref().map_or(0, |m| m.net_guest_frames());
                 let net_guest_ip = machine.as_ref().and_then(|m| m.net_observed_guest_ip());
@@ -715,7 +667,7 @@ fn worker_loop(
                 let (disks, audio_moving, has_audio) =
                     machine.as_ref().map_or((Vec::new(), false, false), |m| lights.sample(&**m));
                 let status = Status {
-                    mips, kernel_hz, cpu_halted, cpu_stopped, guest_power_off, chd_sync_pending,
+                    mips, kernel_hz, cpu_halted, cpu_stopped, chd_sync_pending,
                     net_frames, net_guest_ip, net_guest_gateway, net_nat_gateway,
                     pcap_status, disks, audio_moving, has_audio,
                     ..Status::default()
@@ -993,15 +945,20 @@ fn worker_loop(
                 let _ = evt_tx.send(Evt::Stopped);
                 let _ = evt_tx.send(Evt::SyncDone(synced));
             }
-            Ok(Cmd::CowCommit { base, chd_diff }) => {
+            Ok(Cmd::CowCommit { base, chd }) => {
                 // File-level commit (the GUI only offers this while stopped, so
                 // the disk files are closed). CHD recompresses with progress; raw
                 // applies the overlay in place.
-                if let Some(diff) = chd_diff {
+                if chd {
+                    let diff = iris::chd_disk::diff_path_for(std::path::Path::new(&base));
                     if diff.exists() {
                         let _ = evt_tx.send(Evt::SyncProgress { disk: 0, total: 1, fraction: 0.0 });
-                        let progress = |f| { let _ = evt_tx.send(Evt::SyncProgress { disk: 0, total: 1, fraction: f }); };
-                        match fold_diff(&base, &diff, progress) {
+                        match iris::chd_disk::flatten_diff(
+                            std::path::Path::new(&base),
+                            &diff,
+                            &mut |f| { let _ = evt_tx.send(Evt::SyncProgress { disk: 0, total: 1, fraction: f }); },
+                            &|| false,
+                        ) {
                             Ok(()) => { let _ = evt_tx.send(Evt::SyncDone(1)); }
                             Err(e) => {
                                 let _ = evt_tx.send(Evt::Error(t!("emu-commit-failed", error = e.to_string())));
@@ -1036,10 +993,19 @@ fn worker_loop(
                     }
                 }
             }
-            Ok(Cmd::CowReset { base, chd_diff }) => {
+            Ok(Cmd::CowReset { base, chd }) => {
                 // Roll back: discard the overlay. File-level; stopped-only.
-                match discard_overlay(&base, chd_diff) {
+                let target = if chd {
+                    iris::chd_disk::diff_path_for(std::path::Path::new(&base))
+                } else {
+                    let _ = std::fs::remove_file(format!("{base}.overlay.dirty"));
+                    std::path::PathBuf::from(format!("{base}.overlay"))
+                };
+                match std::fs::remove_file(&target) {
                     Ok(()) => { let _ = evt_tx.send(Evt::CowDone { committed: false }); }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let _ = evt_tx.send(Evt::CowDone { committed: false });
+                    }
                     Err(e) => { let _ = evt_tx.send(Evt::Error(t!("emu-rollback-failed", error = e.to_string()))); }
                 }
             }

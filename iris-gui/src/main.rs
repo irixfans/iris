@@ -559,7 +559,7 @@ impl App {
             let name = std::path::Path::new(&base).file_name().and_then(|n| n.to_str()).unwrap_or(&base).to_string();
             let label = crate::extra_ui::scsi_name(key);
             ui.label(RichText::new(t!("menu-cow-disk", id = &label, name = &name)).weak());
-            if !self.app.named_diff(key) && ui.button(t!("menu-cow-commit")).tip(t!("menu-cow-commit-tip")).clicked() {
+            if ui.button(t!("menu-cow-commit")).tip(t!("menu-cow-commit-tip")).clicked() {
                 self.run_app(AppAction::Session(SessionAction::ApplyChanges { key }));
                 ui.close();
             }
@@ -1696,8 +1696,10 @@ impl App {
             // After a soft power-off the core stops the CPU but keeps the window
             // running, so the last frame stays frozen on screen. Dim it with a
             // translucent grey scrim + label so it reads as inactive, not live.
-            // Only the guest's own power-off: a paused or idle machine is not off.
-            if self.app.session().handle().status.guest_power_off.is_some() {
+            // Keyed on `cpu_stopped` (a real CPU stop), NOT `cpu_halted` — the
+            // latter also trips on 0-MIPS idle at the PROM, which would wrongly
+            // dim a machine that's only paused. The frame underneath stays visible.
+            if self.app.session().handle().status.cpu_stopped {
                 let p = ui.painter_at(fb_rect);
                 p.rect_filled(fb_rect, 0.0, Color32::from_rgba_unmultiplied(40, 42, 48, 130));
                 p.text(
@@ -2086,7 +2088,7 @@ impl App {
                     ui.label(RichText::new(t!("help-network-serial-heading")).strong());
                     ui.label(t!("help-network-serial",
                         serial = serial_console::console_port(&self.app.config()).map_or("-".into(), |p| p.to_string()),
-                        monitor = config_ui::monitor_port(&self.app.config()).map_or("-".into(), |p| p.to_string())));
+                        monitor = config_ui::monitor_port(&self.app.config()).to_string()));
                     ui.add_space(6.0);
                     ui.label(RichText::new(t!("help-privacy")).strong());
                     ui.label(t!("help-network-privacy"));

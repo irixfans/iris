@@ -26,9 +26,8 @@ status-cdrom-tip = CD-ROM { $id }: { $disc }
 status-cdrom-empty-tip = CD-ROM { $id }: no disc
 status-chd-sync-pending = Changes are merged into the disk image when the machine stops.
 status-net-guest-ip = Guest address: { $ip }
-status-audio-tip = Audio: click to mute
-status-audio-playing-tip = Audio: playing, click to mute
-status-audio-muted-tip = Audio: muted, click to unmute
+status-audio-tip = Audio
+status-audio-playing-tip = Audio: playing
 status-serial-tip = Serial console
 status-serial-connected-tip = Serial console: connected
 
@@ -61,4 +60,3 @@ session-discard-ok = Discard
 session-restore-changed-title = Restore { $name }?
 session-restore-changed-body = Not saved in this state, and written to since: { $disks }. IRIX would carry on from what it remembers of the disk, which can ruin the filesystem. Copy-on-write disks (.raw or .img) are saved with a state.
 session-restore-anyway = Restore Anyway
-session-named-diff = This disk keeps its changes in its own diff file: the base image is left as it is.

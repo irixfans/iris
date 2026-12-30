@@ -446,7 +446,7 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
 }
 
 /// The monitor console's loopback port, default filled in.
-pub fn monitor_port(cfg: &MachineConfig) -> Option<u16> {
+pub fn monitor_port(cfg: &MachineConfig) -> u16 {
     iris_gui_core::controller::debug::monitor_port(cfg)
 }
 
@@ -455,12 +455,10 @@ pub fn monitor_port(cfg: &MachineConfig) -> Option<u16> {
 fn show_host_ports(ui: &mut Ui, cfg: &mut MachineConfig) {
     ui.separator();
     ui.heading(t!("config-host-ports"));
-    let mut ports: Vec<u16> = monitor_port(cfg).into_iter().collect();
+    let mut ports = vec![monitor_port(cfg)];
     Grid::new("host_ports_grid").num_columns(2).striped(true).show(ui, |ui| {
-        if !cfg.no_monitor {
-            port_row(ui, t!("config-port-monitor"), t!("config-port-monitor-tip"),
-                     &mut cfg.monitor_port, iris::monitor::DEFAULT_PORT);
-        }
+        port_row(ui, t!("config-port-monitor"), t!("config-port-monitor-tip"),
+                 &mut cfg.monitor_port, iris::monitor::DEFAULT_PORT);
         for (n, default) in iris::dev::serial_dev::ports(cfg.machine.profile).iter().filter_map(|p| Some((p.0, p.1?))) {
             let at = format!("serial{n}");
             let entry = cfg.devices.iter().position(|d| d.at.as_deref() == Some(&at));
@@ -935,7 +933,7 @@ fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) 
                     // size, so it's unambiguous that changes are landing here and that
                     // this is the file folded back into the disk on a clean exit.
                     if dev.path.ends_with(".chd") {
-                        let diff = dev.chd_diff();
+                        let diff = iris::chd_disk::diff_path_for(Path::new(&dev.path));
                         if let Ok(meta) = std::fs::metadata(&diff) {
                             let mb = meta.len() as f64 / (1024.0 * 1024.0);
                             ui.label(t!("config-scsi-overlay"));

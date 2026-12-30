@@ -19,7 +19,7 @@ use crate::gdb_stub::CpuDebug;
 use crate::gfx_display::GfxDisplay;
 use crate::hptimer::TimerManager;
 use crate::machine_state::GuestState;
-use crate::monitor::Monitor;
+use crate::monitor::{Monitor, DEFAULT_PORT as DEFAULT_MONITOR_PORT};
 use crate::net::{GatewayConfig, Link};
 use crate::perf_monitor::PerfMonitor;
 use crate::scsi::ScsiBus;
@@ -846,15 +846,6 @@ impl BoardIo {
         }
         self.devices.extend(cards.devices());
         self.monitor.extend(cards.devices());
-        // After the board's buses: a snapshot pairs those with its slots and adds the cards' itself.
-        let (disks, on_cards) = (std::mem::replace(&mut self.disks, Box::new(|_| {})), cards.clone());
-        self.disks = Box::new(move |f| {
-            disks(&mut |board| {
-                let mut all = board.to_vec();
-                all.extend(on_cards.disk_buses().into_iter().map(|d| d.bus));
-                f(&all)
-            })
-        });
         let (reset, cards) = (std::mem::replace(&mut self.reset, Box::new(|| {})), cards.clone());
         self.reset = Box::new(move || {
             cards.power_on();
@@ -880,7 +871,7 @@ pub struct Machine<C: Device + Resettable + NodeSnapshot + 'static, F: Device + 
     release: fn(&C),
     timers: Arc<TimerManager>,
     monitor: Arc<Monitor>,
-    monitor_port: Option<u16>,
+    monitor_port: u16,
     ci: bool,
     nvram: String,
     nat: Option<Nat>,
@@ -963,7 +954,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
             release,
             timers,
             monitor: Arc::new(monitor),
-            monitor_port: cfg.monitor_listen_port(),
+            monitor_port: cfg.monitor_port.unwrap_or(DEFAULT_MONITOR_PORT),
             ci: cfg.ci,
             nvram: cfg.nvram.clone(),
             nat,
@@ -1090,15 +1081,12 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
 
 impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + NodeSnapshot + 'static> Workstation for Machine<C, F> {
     fn start(&mut self) {
-        self.monitor.set_power_off(None);
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to start machine after fatal device failure: {fault}");
             return;
         }
         self.lifecycle = GuestState::Starting;
-        if let Some(port) = self.monitor_port {
-            self.monitor.clone().start_server(format!("127.0.0.1:{port}"));
-        }
+        self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
         self.restart_peripherals();
         if !self.ci {
             self.cpu_start();
@@ -1132,7 +1120,6 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         }
     }
     fn reset(&mut self) {
-        self.monitor.set_power_off(None);
         self.stop();
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to reset machine after fatal device failure: {fault}");

@@ -122,7 +122,7 @@ pub struct Machine {
     hpc3: Hpc3,
     monitor: Arc<Monitor>,
     /// TCP port the monitor serves on 127.0.0.1 (`cfg.monitor_port`).
-    monitor_port: Option<u16>,
+    monitor_port: u16,
     /// Sender for async machine events (HardReset, PowerOff) from devices.
     pub event_tx: MachineEvents,
     event_rx: Option<MachineEventQueue>,
@@ -253,7 +253,7 @@ impl Machine {
         let display_resolution = [board.as_ref(), resolved.heads().next()].map(|b| b.map_or_else(Default::default, |b| b.resolution));
         let board = board.map(|b| b.model);
         let newport_active = board == Some(GraphicsBoard::Newport);
-        let monitor_port = cfg.monitor_listen_port();
+        let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
         let cfg_cpu_model = cfg.cpu_part().expect("validate() accepted the cpu");
 
         let guinness = cfg.machine.profile.guinness();
@@ -922,7 +922,6 @@ impl Machine {
     }
 
     pub fn start(&mut self) {
-        self.monitor.set_power_off(None);
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to start machine after fatal device failure: {fault}");
             return;
@@ -954,9 +953,7 @@ impl Machine {
         // otherwise) — always start, even in CI mode, so debug helpers
         // (status/regs/bt/dis) stay reachable while iris-ci drives the serial
         // console.
-        if let Some(port) = self.monitor_port {
-            self.monitor.clone().start_server(format!("127.0.0.1:{port}"));
-        }
+        self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
 
         // CI mode: the harness drives startup via `restore` / `start`. Don't
         // autostart the CPU so the first command finds a quiet machine.
@@ -1425,7 +1422,6 @@ impl Machine {
     /// Stop all threads, power-on reset every device in-place, restart peripherals.
     /// The CPU is left stopped — the monitor `run` command (or debugger) should start it.
     pub fn reset(&mut self) {
-        self.monitor.set_power_off(None);
         self.stop();
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to reset machine after fatal device failure: {fault}");
@@ -1790,28 +1786,6 @@ mod controller_lifetime_tests {
         assert!(error.contains("hpc3/c0/t2") && error.contains("IP/PREFIX"), "{error}");
     }
 
-    #[test]
-    fn no_monitor_binds_no_port() {
-        let nv = TempPath::dir("indy-no-monitor");
-        let nv_dir = nv.to_path_buf();
-        let bound = |no_monitor: bool| {
-            let nv = nv_dir.clone();
-            crate::display_stop_tests::big_stack(move || {
-                let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &parts::R4400_150);
-                nvram_in(&mut cfg, &nv);
-                cfg.monitor_port = Some(0);
-                cfg.no_monitor = no_monitor;
-                let mut machine = Box::new(Machine::new(cfg));
-                machine.start();
-                let bound = machine.monitor().bound_addr().is_some();
-                machine.stop();
-                bound
-            })
-        };
-        assert!(bound(false), "the control: a port is served");
-        assert!(!bound(true));
-    }
-
     /// A reset, or a restore of a live checkpoint, replaces the machine that
     /// asked for the hard resets still queued: the event thread drops them.
     #[test]
@@ -1879,41 +1853,6 @@ mod controller_lifetime_tests {
                 .unwrap();
             assert_eq!(std::fs::read(nv.join("console.log")).unwrap(), want, "serial_log_overwrite = {overwrite}");
         }
-    }
-
-    #[test]
-    fn a_start_or_restore_ends_the_power_off() {
-        use crate::workstation::PowerOff;
-        let nv = TempPath::dir("indy-power-off-state");
-        let mut machine = build_machine(&nv);
-        let saves = nv.join("saves");
-        crate::snapshot::save_in(&mut *machine, &saves, "s").unwrap();
-        let off = Some(PowerOff { flushed: false });
-        machine.monitor.set_power_off(off);
-        crate::snapshot::load_in(&mut *machine, &saves, "s").unwrap();
-        assert_eq!(Workstation::guest_power_off(&*machine), None, "restored");
-        machine.stop_guest();
-        machine.monitor.set_power_off(off);
-        machine.start_guest().unwrap();
-        assert_eq!(Workstation::guest_power_off(&*machine), None, "started");
-        machine.stop();
-    }
-
-    /// A power-off still queued when the machine is reset is dropped with it.
-    #[test]
-    fn a_reset_makes_a_queued_power_off_stale() {
-        let nv = TempPath::dir("indy-stale-power-off");
-        let mut machine = build_machine(&nv);
-        iris_env::EXIT_ON_POWEROFF.set(false);
-        machine.register_system_controller();
-        let slot = machine.machine_slot();
-        // The event thread waits for the machine until the reset is over.
-        let held = slot.lock();
-        machine.event_tx.send(crate::traits::MachineEvent::PowerOff).unwrap();
-        machine.reset();
-        drop(held);
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        assert_eq!(Workstation::guest_power_off(&*machine), None);
     }
 
     /// #102: `machine-start`'s acknowledgement names the transition it
@@ -2031,15 +1970,8 @@ mod controller_lifetime_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(counted(), Some(2), "power-off did not flush the overlay's record");
-        let wait = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while Workstation::guest_power_off(&*machine).is_none() && std::time::Instant::now() < wait {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!(Workstation::guest_power_off(&*machine), Some(crate::workstation::PowerOff { flushed: true }));
         let held = crate::cow_disk::load_dirty_sidecar(std::path::Path::new(&sidecar)).unwrap_or_default();
         assert!(held.contains(&3) && held.contains(&4), "power-off left no record of the written sectors");
-        machine.reset();
-        assert_eq!(Workstation::guest_power_off(&*machine), None, "a reset machine is not powered off");
 
         // The machine closes its disks as it drops, before `nv` goes.
         drop(machine);

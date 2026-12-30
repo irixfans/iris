@@ -40,10 +40,6 @@ hashes are given where a change is easiest to understand by reading the commit.
 - On the Origin 2000, IMPACT DMA reads the 8-byte page tables that IRIX builds there; on an Octane it reaches memory above 4 GB.
 - `log gr2 on` now works in a normal build and reports the HQ2 commands and GEDMA transfers the model does not
   support. GR2 (Indy and Indigo2).
-### Settings
-
-- `no_monitor` serves no monitor console.
-- `nat_dns` names the server NAT sends the guest's UDP DNS queries to.
 
 ### Machines
 
@@ -153,20 +149,12 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Audio
 
-- Android: an audio service that is slow or stuck no longer holds up the
-  start or stop of a machine.
-- iris-gui: clicking the audio light mutes and unmutes the sound, until clicked again.
 - HAL2 digital loopback no longer grows host memory indefinitely when transmission runs with reception
   stopped. Indy and Indigo2.
 - Sound on Android, through AAudio.
 
 ### Front ends
 
-- iris-gui: stopping the CPU from the monitor no longer counts as a guest
-  power-off, and a power-off whose disks could not be flushed is reported and
-  leaves the machine up.
-- Rolling back or committing a disk's changes is refused while another iris has the disk open.
-- iris-gui: converting a CHD disk is refused while another iris has it open.
 - iPad and Android: a machine whose state cannot be saved when the app leaves the screen keeps running, and the reason is
   shown. It was stopped and the session lost.
 - A machine suspended when the iPad or Android app left the screen now resumes at Power On (the button says
@@ -419,12 +407,6 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - A SCSI disk or DaynaPort that cannot be set up is returned as an error by
   `Machine::try_new`; it ended the process (all machines).
-- Fuel and Tezro: Fibre Channel disks are flushed at power-off and exit like the other disks.
-- An uncompressed CHD with `overlay = true` is refused with a reason, instead of leaving an empty diff that no start
-  can open.
-- `chd_diff_path` puts a CHD disk's writes in a file you name, over a base that
-  is never committed to; the GUI follows it (all machines).
-- A CHD's diff is locked while in use: a second iris on the same CHD disk, `--ci` runs included, is now refused.
 - A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
   `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
 - The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.
@@ -460,11 +442,6 @@ hashes are given where a change is easiest to understand by reading the commit.
 ### Networking
 
 - `mkdir` of a directory that already exists on the NFS share says "File exists" instead of "I/O error". All machines.
-- `nat_isolate_host = true` keeps the guest from reaching the host through NAT: loopback and the host's own
-  addresses. The internet and LAN stay reachable.
-- NAT passes the guest UDP only from addresses it has sent to.
-- NAT limits the guest's flows and TFTP transfers on each network card (256 UDP, 256 TCP, 16 ping, 16 TFTP; 64 UDP
-  and TCP on macOS and iPad), so one card can no longer use up the emulator's file descriptors.
 - Live subnet, port-forward and capture-interface changes survive network-backend restarts, including
   guest resets. All machines using the shared network link.
 - IRIX 5.3 no longer freezes during NFS writes or other heavy transmit traffic. A packet could go out before

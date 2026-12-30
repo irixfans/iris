@@ -34,9 +34,6 @@ impl AppController {
         if self.conversion.is_some() && matches!(action, SessionAction::ApplyChanges { .. } | SessionAction::RollBack { .. }) {
             return Enabled::No(t!("convert-busy"));
         }
-        if matches!(action, SessionAction::ApplyChanges { key } if self.named_diff(*key)) {
-            return Enabled::No(t!("session-named-diff"));
-        }
         // The guest's memory holds what it knows of its disks.
         if matches!(action, SessionAction::ApplyChanges { .. } | SessionAction::RollBack { .. }) && self.suspended() {
             return Enabled::No(t!("session-suspended-disks"));
@@ -174,14 +171,11 @@ impl AppController {
                 }
             }
             SessionAction::ApplyChanges { key } => {
-                if self.named_diff(key) {
-                    return;
-                }
-                if let Some((base, chd_diff)) = self.overlay(key) {
-                    if chd_diff.is_some() {
+                if let Some((base, chd)) = self.overlay(key) {
+                    if chd {
                         self.session_mut().syncing = Some(session::SyncProgress { disk: 0, total: 1, fraction: 0.0 });
                     }
-                    self.session_mut().send(Cmd::CowCommit { base, chd_diff });
+                    self.session_mut().send(Cmd::CowCommit { base, chd });
                 }
             }
             SessionAction::RollBack { key } => {
@@ -264,29 +258,22 @@ impl AppController {
         self.config()
             .disks()
             .into_iter()
-            .filter_map(|(k, _)| self.overlay(k).map(|(b, d)| (k, b, d.is_some())))
+            .filter_map(|(k, _)| self.overlay(k).map(|(b, c)| (k, b, c)))
             .collect()
     }
 
-    /// Whether `key` keeps its diff where the config says, over a base never written.
-    pub fn named_diff(&self, key: u8) -> bool {
-        self.config().disk(key).is_some_and(|d| d.chd_diff_path.is_some())
-    }
-
-    /// The image of `key` and, for a CHD, its diff, when it has changes on disk.
-    fn overlay(&self, key: u8) -> Option<(String, Option<std::path::PathBuf>)> {
+    fn overlay(&self, key: u8) -> Option<(String, bool)> {
         let dev = self.config().disk(key)?;
         if dev.is_cdrom() || dev.scratch || dev.path.trim().is_empty() {
             return None;
         }
         let chd = iris::chd_disk::is_chd(&dev.path);
-        let diff = chd.then(|| dev.chd_diff());
-        let exists = if let Some(diff) = &diff {
-            diff.exists()
+        let exists = if chd {
+            iris::chd_disk::diff_path_for(Path::new(&dev.path)).exists()
         } else {
             dev.overlay && Path::new(&format!("{}.overlay", dev.path)).exists()
         };
-        exists.then(|| (dev.path.clone(), diff))
+        exists.then(|| (dev.path.clone(), chd))
     }
 
     /// The drive number a disc command takes for the CD-ROM at `key`: the
@@ -624,8 +611,8 @@ impl AppController {
                 self.restore(name, fx)
             }
             (Answer::Confirmed { purpose: session::ROLL_BACK, yes: true }, Pending::RollBack(key)) => {
-                if let Some((base, chd_diff)) = self.overlay(key) {
-                    self.session_mut().send(Cmd::CowReset { base, chd_diff });
+                if let Some((base, chd)) = self.overlay(key) {
+                    self.session_mut().send(Cmd::CowReset { base, chd });
                 }
             }
             (Answer::Confirmed { purpose: session::RESET_NVRAM, yes: true }, _) => self.reset_nvram(fx),

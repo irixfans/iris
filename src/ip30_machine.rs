@@ -295,7 +295,7 @@ pub struct OctaneMachine {
     flash_lines: Vec<Arc<CachedFlashLines>>,
     timer_manager: Arc<TimerManager>,
     monitor: Arc<crate::monitor::Monitor>,
-    monitor_port: Option<u16>,
+    monitor_port: u16,
     /// The console UART's in-process host end in CI mode (`--ci`).
     ci_serial: Option<Arc<crate::dev::serial_host::CiSerialBackend>>,
     /// What the front end types on the console, `--ci` or not.
@@ -744,7 +744,7 @@ impl OctaneMachine {
         {
             monitor.register_device(d);
         }
-        let monitor_port = cfg.monitor_listen_port();
+        let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
         let ci_serial = cfg.ci.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
         let keys = Arc::new(ConsoleKeys::default());
         Self::connect_serial(cfg, &ioc3, ci_serial.as_ref(), &keys)?;
@@ -924,7 +924,6 @@ impl OctaneMachine {
     }
 
     pub fn start(&mut self) {
-        self.monitor.set_power_off(None);
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to start machine after fatal device failure: {fault}");
             return;
@@ -932,9 +931,7 @@ impl OctaneMachine {
         if let Ok(starting) = self.lifecycle.transition(crate::machine_state::GuestState::Starting) {
             self.lifecycle = starting;
         }
-        if let Some(port) = self.monitor_port {
-            self.monitor.clone().start_server(format!("127.0.0.1:{port}"));
-        }
+        self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
         self.restart_peripherals();
         // CI mode: the harness starts the CPU (`iris-ci start`).
         if self.ci_serial.is_none() {
@@ -962,7 +959,6 @@ impl OctaneMachine {
     /// flash keep their contents, the cached flash lines are lost, every
     /// PCI function's header returns to power-up (RST#).
     pub fn reset(&mut self) {
-        self.monitor.set_power_off(None);
         self.stop();
         if let Some(fault) = &self.fatal_fault {
             eprintln!("iris: refusing to reset machine after fatal device failure: {fault}");

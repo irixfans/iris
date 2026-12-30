@@ -325,7 +325,7 @@ impl SessionController {
             } else {
                 RunState::Stopped
             }
-        } else if s.guest_power_off.is_some() {
+        } else if s.cpu_stopped {
             RunState::PoweredOff
         } else if s.cpu_halted {
             RunState::Halted
@@ -609,24 +609,17 @@ impl SessionController {
             });
         }
         if s.has_audio || !live {
-            let muted = iris::host_audio::muted();
             lights.push(DeviceLight {
                 id: ids::status::AUDIO.into(),
                 icon: Icon::Audio,
-                state: if !live || muted {
+                state: if !live {
                     LightState::Off
                 } else if s.audio_moving {
                     LightState::Active
                 } else {
                     LightState::Idle
                 },
-                tooltip: if muted {
-                    t!("status-audio-muted-tip")
-                } else if s.audio_moving {
-                    t!("status-audio-playing-tip")
-                } else {
-                    t!("status-audio-tip")
-                },
+                tooltip: if s.audio_moving { t!("status-audio-playing-tip") } else { t!("status-audio-tip") },
                 badge: None,
                 target: LightTarget::Audio,
             });
@@ -737,18 +730,13 @@ impl SessionController {
             self.events.push(SessionEvent::Halted);
         }
         self.prev_halted = halted || !running;
-        // Not `cpu_stopped`: the monitor stops the CPU too.
-        let flushed = s.guest_power_off.filter(|_| running);
-        let stopped = flushed.is_some();
+        let stopped = running && s.cpu_stopped;
         if stopped && !self.prev_stopped {
             self.events.push(SessionEvent::PoweredOff);
             // The guest shut itself down: fold CHD diffs now, so a later quit
             // (however it happens; Cmd+Q bypasses the window close) has
             // nothing left to do. clanker/gui/cmd-q-bypasses-close-intercept-fold-on-poweroff.md
-            if flushed == Some(false) {
-                // Left up, so the writes still held are not dropped with it.
-                fx.push(Effect::Toast(t!("toast-guest-off-unflushed")));
-            } else if self.emu.has_pending_chd_sync() && self.syncing.is_none() {
+            if self.emu.has_pending_chd_sync() && self.syncing.is_none() {
                 fx.push(Effect::Toast(t!("toast-guest-off-syncing")));
                 self.syncing = Some(SyncProgress { disk: 0, total: 0, fraction: 0.0 });
                 self.emu.send(Cmd::SyncDisks);
@@ -1039,21 +1027,5 @@ mod tests {
         assert_eq!(disk.state, LightState::Off);
         assert!(bar.lights.iter().all(|l| l.state == LightState::Off));
         assert!(bar.lights.iter().any(|l| l.target == LightTarget::Network));
-    }
-
-    #[test]
-    fn only_a_guest_power_off_that_flushed_stops_the_machine() {
-        let mut s = SessionController::spawn(std::sync::Arc::new(crate::controller::NoWake));
-        let mut after = |status: Status| {
-            (s.prev_stopped, s.stop_at) = (false, None);
-            s.emu.status = status;
-            let mut fx = Vec::new();
-            s.drain(&mut fx);
-            (s.stop_at.is_some(), fx.len())
-        };
-        let up = Status { running: true, cpu_stopped: true, ..Status::default() };
-        assert_eq!(after(up.clone()), (false, 0), "a CPU the monitor stopped");
-        assert_eq!(after(Status { guest_power_off: Some(true), ..up.clone() }), (true, 0));
-        assert_eq!(after(Status { guest_power_off: Some(false), ..up }), (false, 1), "told, and left up");
     }
 }

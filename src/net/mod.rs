@@ -88,8 +88,6 @@ pub struct GatewayConfig {
     /// Fixed upstream for guest DNS queries. None follows the host's configured
     /// DNS server (see `crate::net::host_dns`), falling back to 8.8.8.8.
     pub dns_upstream: Option<SocketAddr>,
-    /// Refuse guest traffic that would be relayed to this machine.
-    pub isolate_host: bool,
     /// NFS configuration; if Some, portmap and NAT redirection for NFS/mountd are enabled.
     pub nfs: Option<NfsConfig>,
     /// Port forwarding rules: host listens and forwards to the guest.
@@ -125,7 +123,6 @@ impl Default for GatewayConfig {
             client_ip:    subnet.client_ip,
             netmask:      subnet.netmask,
             dns_upstream: None,
-            isolate_host: false,
             nfs:          None,
             port_forwards: vec![],
             mode:         NetMode::Nat,
@@ -148,8 +145,6 @@ impl GatewayConfig {
             gateway_ip: subnet.gateway_ip,
             client_ip: subnet.client_ip,
             netmask: subnet.netmask,
-            dns_upstream: net.dns_upstream,
-            isolate_host: net.isolate_host,
             nfs: net.nfs.clone(),
             port_forwards: net.port_forward.clone(),
             mode: net.mode,
