@@ -17,6 +17,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Machines
 
+- Indy and Indigo2: a PROM that sizes all four memory banks no longer loses RAM when the large banks come first; with three
+  128 MB banks the guest saw 320 MB instead of 384.
 - `prom_patch` (`--prom-patch`) stores a short list of words into the Indy or
   Indigo2 PROM image at load, so a little-endian program can start under the
   stock PROM. The file names the blake3 of the image it is for, which iris now

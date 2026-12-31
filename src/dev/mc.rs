@@ -533,13 +533,14 @@ impl MemoryController {
         let mut h3 = (memcfg1 & 0xFFFF) as u16;
         let mut changed = false;
 
-        if self.ram_sizes[2] > 0 && (h2 >> 13) & 1 == 0 {
+        // A nonzero half with VLD clear is a size the PROM parked until it places the bank: leave it.
+        if self.ram_sizes[2] > 0 && h2 == 0 {
             if let Some(enc) = Self::encode_memcfg_half_at(self.base_shift, HIMEM_BASE, self.ram_sizes[2]) {
                 h2 = enc;
                 changed = true;
             }
         }
-        if self.ram_sizes[3] > 0 && (h3 >> 13) & 1 == 0 {
+        if self.ram_sizes[3] > 0 && h3 == 0 {
             if let Some(enc) =
                 Self::encode_memcfg_half_at(self.base_shift, HIMEM_BASE + BANK_SIZE, self.ram_sizes[3])
             {
@@ -1712,6 +1713,16 @@ mod tests {
         assert!(addrs[2].is_some(), "bank 2 should be synthesized");
         assert!(addrs[3].is_some(), "bank 3 should be synthesized");
         assert_eq!(addrs[2].unwrap().0, crate::ip22_bus::HIMEM_BASE);
+    }
+
+    /// A PROM parks each bank's size in MEMCFG1, valid clear, while it places lomem.
+    #[test]
+    fn himem_synthesis_leaves_a_parked_size_alone() {
+        let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
+        let mc = MemoryController::new(eeprom, true, [128, 128, 128, 0]);
+        assert_eq!(mc.write32((MC_BASE + REG_MEMCFG1) as u64, 0x5fff_0000), BUS_OK);
+        assert_eq!(mc.write32((MC_BASE + REG_MEMCFG0) as u64, 0x7f20_7f40), BUS_OK);
+        assert_eq!(mc.get_memcfg().1, 0x5fff_0000);
     }
 
     /// The IP28 PROM's own MEMCFG0 write, copied from a POST trace:
