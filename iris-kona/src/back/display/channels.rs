@@ -66,6 +66,7 @@
 //! Ported from hw/misc/sgi-kona.c in jamesbraid/qemu-sgi-origami.
 
 use crate::back::store::layout::{allocation, depth_for_word, Budget, Depth};
+use super::option::MASK_TVO;
 use crate::defs::*;
 use crate::stream::Stream;
 use crate::devlog::LogModule;
@@ -76,6 +77,10 @@ pub const CHANNELS: usize = crate::ident::CHANNELS as usize;
 /// The GVO option board's video output chip: the VOC id the display requests name its channel by, and so the
 /// first of its pair (the second is the next id).
 pub const GVO_ID: u32 = 0xc6;
+
+/// The TVO option board's video output chip that names its channel. The firmware keeps records for the next two
+/// ids as well, which follow this one; here they name nothing.
+pub const TVO_ID: u32 = 0x5e;
 
 /// The words a channel's format is named by: sixteen of the file's name and its datestamp.
 pub const NAME_WORDS: usize = 17;
@@ -192,9 +197,10 @@ pub struct Channels {
     budget: Budget,
     /// The channels the display board has, at most `CHANNELS`: those past it do not exist.
     count: usize,
-    /// The option mask the board reports (request 18), and whether the option board's channel exists: the
-    /// firmware found its video output chips. That channel is the one after the display channels, named
-    /// by its VOC id, `GVO_ID`.
+    /// The option mask the board reports (request 18), and whether a GVO's channel exists: the firmware found
+    /// its video output chips. A TVO's exists from its option type alone. It is the one after the display
+    /// channels, named by its VOC id, `GVO_ID` or `TVO_ID` (software expectation, kona
+    /// devices/dg/tvo-option.md, "The channel and the requests about it").
     option_mask: u32,
     option_channel: bool,
 }
@@ -231,6 +237,10 @@ impl Channels {
     /// The board's option mask, as request 18 reports it.
     pub fn with_option_mask(mut self, mask: u32) -> Self {
         self.option_mask = mask;
+        if let Some(option) = self.option_index() {
+            self.channel[option].placement = [0; 8]; // a TVO's, before a format loads (inferred)
+            self.channel[option].source = TVO_ID;
+        }
         self
     }
 
@@ -246,14 +256,18 @@ impl Channels {
 
     /// The index of the option board's channel, when it exists.
     pub fn option_index(&self) -> Option<usize> {
-        (self.option_channel && self.count < CHANNELS).then_some(self.count)
+        ((self.option_channel || self.has_tvo()) && self.count < CHANNELS).then_some(self.count)
+    }
+
+    fn has_tvo(&self) -> bool {
+        self.option_mask == MASK_TVO
     }
 
     /// The channel a request's channel word names: a display channel by its number, the option board's by
     /// its VOC id or its index; None for one the board lacks.
     pub fn physical(&self, word: u32) -> Option<usize> {
         match self.option_index() {
-            Some(option) if word == GVO_ID || word as usize == option => Some(option),
+            Some(option) if word == if self.has_tvo() { TVO_ID } else { GVO_ID } || word as usize == option => Some(option),
             _ => ((word as usize) < self.count).then_some(word as usize),
         }
     }
@@ -374,7 +388,8 @@ impl Channels {
             // The version, the channel mask (the display channels), 0, and the option mask.
             VIDEO_GET_BOARD_CONFIG => put(0, &[1, (1u32 << self.count) - 1, 0, self.option_mask]),
             VIDEO_GET_CHANNEL_CONFIG => {
-                put(0, &[1 | if channel == 0 { 2 } else { 0 } | if ch.enabled { 0xc } else { 0 }]);
+                let tvo = self.has_tvo() && self.option_index() == Some(channel);
+                put(0, &[1 | if channel == 0 { 2 } else { 0 } | if ch.enabled { 0xc } else { 0 } | if tvo { 0x400 } else { 0 }]);
                 put(1, &ch.name);
                 put(18, &[ch.cursor_priority]);
             }
@@ -396,10 +411,11 @@ impl Channels {
     /// words and the cursor priority keep their values. Then every channel is blanked, as the
     /// display set-up that follows does.
     fn default_state(&mut self) {
+        let tvo = self.option_index().filter(|_| self.has_tvo());
         for (i, ch) in self.channel.iter_mut().enumerate() {
             ch.enabled = false;
             ch.loaded = false;
-            ch.source = i as u32;
+            ch.source = if tvo == Some(i) { TVO_ID } else { i as u32 };
             ch.name[0] = 0;
             ch.name[NAME_WORDS - 1] = 0;
             ch.pan = [0, 0, FB.0, FB.1];
@@ -800,6 +816,33 @@ mod tests {
         c.reset();
         assert_eq!((c.physical(0xc6), c.option_index()), (None, None));
         assert_eq!(&words(&c.reply(VIDEO_GET_BOARD_CONFIG, &[0]).unwrap())[..5], &[6, 1, 3, 0, 0x10], "the mask is the board's, not the probe's");
+    }
+
+    /// The X server asks for both while it starts, and waits for the replies.
+    #[test]
+    fn a_tvo_has_its_channel_from_the_start_and_answers_for_it_before_a_format_loads() {
+        let mut c = Channels::new(2).with_count(2).with_option_mask(MASK_TVO);
+        for _ in 0..2 {
+            assert_eq!((c.physical(TVO_ID), c.physical(2), c.physical(GVO_ID), c.physical(TVO_ID + 1)), (Some(2), Some(2), None, None));
+            let r = words(&c.reply(VIDEO_GET_CHANNEL_CONFIG, &[TVO_ID]).unwrap());
+            assert_eq!((r[0], r[1]), (7, 0x401), "present, and a TVO's");
+            assert!(r[2..20].iter().all(|&w| w == 0), "no format is loaded");
+            let r = words(&c.reply(VIDEO_GET_RESIZE, &[TVO_ID]).unwrap());
+            assert_eq!(&r[..9], &[8, 0, 0, 0, 0, 0, 0, 1280, 1024]);
+            assert!(r[9..19].iter().all(|&w| w == 0));
+            assert_eq!(words(&c.reply(VIDEO_GET_VAMPIRE, &[TVO_ID]).unwrap())[1], TVO_ID, "its own source, by its id");
+            c.reset();
+        }
+        c.start(&[]);
+        assert_eq!((c.channel[2].source, c.source(2), c.channel[1].source), (TVO_ID, Source::Own, 0));
+        let mut format = [0u32; 383];
+        (format[0], format[23], format[24]) = (TVO_ID, 1080, 1920);
+        c.set(VIDEO_LOAD_FORMAT, &format);
+        c.set(VIDEO_ENABLE_CHANNEL, &[TVO_ID, 1]);
+        assert_eq!((c.channel[2].format, c.channel[2].enabled), ((1920, 1080), true));
+        assert_eq!(c.channel[0].format, FB, "the display channel keeps its format");
+        assert_eq!(words(&c.reply(VIDEO_GET_CHANNEL_CONFIG, &[TVO_ID]).unwrap())[1], 0x40d);
+        assert_eq!(c.source(2), Source::Own);
     }
 
     #[test]

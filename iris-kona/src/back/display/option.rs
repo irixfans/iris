@@ -833,6 +833,13 @@ mod tests {
         e
     }
 
+    #[test]
+    fn blanking_a_tvos_channel_leaves_the_gvos_look_up_table_alone() {
+        let ddc = Ddc::default();
+        tvo_board(&ddc).blank_channel();
+        assert!(ddc.log.lock().unwrap().is_empty());
+    }
+
     fn controls(log: &[(u32, u32)]) -> Vec<u32> {
         log.iter().filter(|w| w.0 == 0xa001).map(|w| w.1).collect()
     }
