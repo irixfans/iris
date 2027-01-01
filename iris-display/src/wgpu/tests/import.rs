@@ -78,7 +78,7 @@ impl Rig {
         let slice = slice.max(hi.alignment).min(hi.slice_bytes);
         let len = len.div_ceil(slice as usize) * slice as usize;
         let buf = HostBuf::new(len, (hi.alignment as usize).max(4096));
-        let imported = match unsafe { ImportedMemory::with_slice_bytes(&gpu, "import test", buf.ptr, len as u64, slice) } {
+        let imported = match unsafe { ImportedMemory::with_slice_bytes(&gpu, "import test", buf.ptr, len as u64, slice, ()) } {
             Ok(Some(m)) => m,
             Ok(None) => {
                 skip(&format!("{len} bytes in {slice}-byte slices do not import on {}", gpu.caps.adapter));
@@ -290,7 +290,7 @@ fn import_one_gib_timing() {
     // Untouched, so the time is the import, not the page faults.
     let buf = HostBuf::new(len, (hi.alignment as usize).max(4096));
     let start = Instant::now();
-    let imported = unsafe { ImportedMemory::new(&gpu, "1 GiB", buf.ptr, len as u64) };
+    let imported = unsafe { ImportedMemory::new(&gpu, "1 GiB", buf.ptr, len as u64, ()) };
     let took = start.elapsed();
     match imported {
         Ok(Some(m)) => println!("import_one_gib_timing: {} 1 GiB in {} slices of {} bytes: {took:?}", gpu.caps.adapter, m.slice_count(), m.slice_bytes()),

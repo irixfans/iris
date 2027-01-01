@@ -29,8 +29,6 @@ pub struct HostBuffer {
     /// The mapping, when the buffer is in host memory.
     ptr: *mut u8,
     gpu: Arc<Gpu>,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    raw: Option<vk::RawMemory>,
 }
 
 // SAFETY: the mapping is plain memory, written by the buffer's one owner.
@@ -41,10 +39,12 @@ impl HostBuffer {
     /// `size` bytes (rounded up to 4), zeroed, with wgpu usages `usage`
     /// (no MAP_* usages).
     pub fn new(gpu: &Arc<Gpu>, label: &str, size: u64, usage: wgpu::BufferUsages) -> HostBuffer {
+        // wgpu can drop an indirect buffer at creation, which would free the mapping under us.
+        assert!(!usage.contains(wgpu::BufferUsages::INDIRECT), "a host buffer cannot be indirect");
         let size = size.max(4).next_multiple_of(4);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if let Some((buffer, ptr, raw)) = vk::create(&gpu.device, label, size, usage) {
-            return HostBuffer { buffer, size, ptr, gpu: Arc::clone(gpu), raw: Some(raw) };
+        if let Some((buffer, ptr)) = vk::create(&gpu.device, label, size, usage, ()) {
+            return HostBuffer { buffer, size, ptr, gpu: Arc::clone(gpu) };
         }
         let buffer = gpu.buffer(label, size, usage | wgpu::BufferUsages::COPY_DST);
         HostBuffer {
@@ -52,8 +52,6 @@ impl HostBuffer {
             size,
             ptr: std::ptr::null_mut(),
             gpu: Arc::clone(gpu),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            raw: None,
         }
     }
 
@@ -81,50 +79,29 @@ impl HostBuffer {
 
 impl Drop for HostBuffer {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if let Some(raw) = self.raw.take() {
-            // The memory outlives every use of the buffer: wgpu releases
-            // the buffer once the GPU is done with it, so wait for that.
+        // Bind groups may outlive us: give the memory back once the GPU is done, not when they go.
+        if !self.ptr.is_null() {
             self.buffer.destroy();
-            let _ = self.gpu.wait(None);
-            raw.free();
         }
     }
 }
 
 /// A Vulkan buffer in host memory, mapped, for `Gpu`'s own upload ring
 /// (which cannot hold an `Arc` of the `Gpu` it lives in): the wgpu buffer,
-/// the mapping and the memory to free. None off Vulkan.
+/// which owns the memory, and the mapping. None off Vulkan.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) fn raw(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> Option<(wgpu::Buffer, *mut u8, vk::RawMemory)> {
-    vk::create(device, label, size, usage)
+pub(super) fn raw(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> Option<(wgpu::Buffer, *mut u8)> {
+    vk::create(device, label, size, usage, ())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub(super) fn raw(_device: &wgpu::Device, _label: &str, _size: u64, _usage: wgpu::BufferUsages) -> Option<(wgpu::Buffer, *mut u8, ())> {
+pub(super) fn raw(_device: &wgpu::Device, _label: &str, _size: u64, _usage: wgpu::BufferUsages) -> Option<(wgpu::Buffer, *mut u8)> {
     None
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(super) mod vk {
     use ash::vk;
-    /// The Vulkan memory behind a host buffer, freed by its owner.
-    pub struct RawMemory {
-        device: ash::Device,
-        memory: vk::DeviceMemory,
-    }
-
-    impl RawMemory {
-        pub fn free(self) {
-            // SAFETY: the memory was allocated on this device, the buffer
-            // bound to it is destroyed and the GPU is idle (HostBuffer::drop).
-            unsafe {
-                self.device.unmap_memory(self.memory);
-                self.device.free_memory(self.memory, None);
-            }
-        }
-    }
-
     fn usage_flags(usage: wgpu::BufferUsages) -> vk::BufferUsageFlags {
         let mut f = vk::BufferUsageFlags::empty();
         for (w, v) in [
@@ -144,7 +121,9 @@ pub(super) mod vk {
     /// A buffer in host-visible, coherent memory that is not device-local,
     /// preferring uncached (write-combined) memory: the CPU only writes it.
     /// None when the device is not a Vulkan one or no such memory exists.
-    pub fn create(wdevice: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> Option<(wgpu::Buffer, *mut u8, RawMemory)> {
+    /// wgpu drops the buffer once no submitted work can reach it, which frees
+    /// the memory and then drops `owner`.
+    pub fn create<O: Send + Sync + 'static>(wdevice: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages, owner: O) -> Option<(wgpu::Buffer, *mut u8)> {
         // SAFETY: the raw device and instance are used only to create,
         // bind and map a buffer of our own, which wgpu then wraps.
         unsafe {
@@ -189,12 +168,68 @@ pub(super) mod vk {
             };
             std::ptr::write_bytes(ptr, 0, size as usize);
             drop(hal_device);
-            let hal_buffer = wgpu::hal::vulkan::Buffer::from_raw(buffer);
+            let hal_buffer = wgpu::hal::vulkan::Buffer::from_raw_externally_owned(
+                buffer,
+                // SAFETY: wgpu-hal runs this when it drops the buffer, which is after the GPU is done with it.
+                Box::new(move || {
+                    device.destroy_buffer(buffer, None);
+                    device.unmap_memory(memory);
+                    device.free_memory(memory, None);
+                    drop(owner);
+                }),
+            );
             let buffer = wdevice.create_buffer_from_hal::<wgpu::hal::api::Vulkan>(
                 hal_buffer,
                 &wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false },
             );
-            Some((buffer, ptr, RawMemory { device, memory }))
+            Some((buffer, ptr))
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod tests {
+    use super::*;
+    use crate::wgpu::device::import_tests::{eventually, gpu, parked, Held};
+    use crate::wgpu::device::GpuOptions;
+
+    /// A stuck copy from the buffer keeps its memory past the fault and the device's drop.
+    #[test]
+    fn memory_a_stalled_submission_reads_outlives_its_buffer_and_device() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let owner = Arc::new(());
+        let Some((buffer, _)) = vk::create(&gpu.device, "held", 64, wgpu::BufferUsages::COPY_SRC, Arc::clone(&owner)) else {
+            return eprintln!("skipped: no host memory for a buffer on {}", gpu.caps);
+        };
+        let Some(held) = Held::new(&gpu) else { return };
+        let target = gpu.buffer("target", 64, wgpu::BufferUsages::COPY_DST);
+        let mut enc = gpu.encoder("copy");
+        enc.copy_buffer_to_buffer(&buffer, 0, &target, 0, 64);
+        gpu.submit(enc);
+        gpu.fail("stalled");
+        buffer.destroy();
+        drop(buffer);
+        drop(gpu);
+        assert_eq!(Arc::strong_count(&owner), 2, "freed while the copy could still run");
+        drop(held);
+        eventually(|| Arc::strong_count(&owner) == 1 && parked() == 0);
+    }
+
+    #[test]
+    fn dropping_a_buffer_a_stalled_submission_reads_does_not_wait() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let buffer = HostBuffer::new(&gpu, "held", 64, wgpu::BufferUsages::COPY_SRC);
+        if buffer.ptr.is_null() {
+            return eprintln!("skipped: no host memory for a buffer on {}", gpu.caps);
+        }
+        let Some(held) = Held::new(&gpu) else { return };
+        let target = gpu.buffer("target", 64, wgpu::BufferUsages::COPY_DST);
+        let mut enc = gpu.encoder("copy");
+        enc.copy_buffer_to_buffer(&buffer.buffer, 0, &target, 0, 64);
+        gpu.submit(enc);
+        let start = std::time::Instant::now();
+        drop(buffer);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        drop(held);
     }
 }

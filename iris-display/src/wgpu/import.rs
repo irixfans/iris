@@ -26,8 +26,6 @@ pub struct ImportedMemory {
     slice_bytes: u64,
     buffers: Vec<wgpu::Buffer>,
     gpu: Arc<Gpu>,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    raw: vk::Raw,
 }
 
 impl ImportedMemory {
@@ -35,12 +33,17 @@ impl ImportedMemory {
     /// import, or needs more slices than it can bind. A `len` over `0xFFFF_F000` is an `Err`: the
     /// kernels' byte offsets are 32 bits, so RAM past 4 GiB (an 8 GiB Octane2) is out of reach.
     ///
+    /// `owner` is what keeps the memory mapped. It is dropped once the device can no longer reach
+    /// it: at once if nothing is imported, otherwise after the value is dropped and the work
+    /// submitted with it has finished. That can be on a wgpu thread, so its drop must not call
+    /// into the device.
+    ///
     /// # Safety
-    /// `ptr..ptr + len` must stay mapped and unmoved until the value is dropped, and the caller
+    /// `ptr..ptr + len` must stay mapped and unmoved until `owner` is dropped, and the caller
     /// must order its own accesses against the GPU's: the device reads and writes it concurrently.
-    pub unsafe fn new(gpu: &Arc<Gpu>, label: &str, ptr: *mut u8, len: u64) -> Result<Option<ImportedMemory>, String> {
+    pub unsafe fn new<O: Send + Sync + 'static>(gpu: &Arc<Gpu>, label: &str, ptr: *mut u8, len: u64, owner: O) -> Result<Option<ImportedMemory>, String> {
         let Some(h) = gpu.caps.host_import else { return Ok(None) };
-        Self::with_slice_bytes(gpu, label, ptr, len, h.slice_bytes)
+        Self::with_slice_bytes(gpu, label, ptr, len, h.slice_bytes, owner)
     }
 
     /// As `new`, with slices of `slice_bytes` (a power of two between the import alignment and
@@ -48,11 +51,11 @@ impl ImportedMemory {
     ///
     /// # Safety
     /// As `new`.
-    pub unsafe fn with_slice_bytes(gpu: &Arc<Gpu>, label: &str, ptr: *mut u8, len: u64, slice_bytes: u64) -> Result<Option<ImportedMemory>, String> {
+    pub unsafe fn with_slice_bytes<O: Send + Sync + 'static>(gpu: &Arc<Gpu>, label: &str, ptr: *mut u8, len: u64, slice_bytes: u64, owner: O) -> Result<Option<ImportedMemory>, String> {
         let Some(h) = gpu.caps.host_import else { return Ok(None) };
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
-            let _ = (h, label, ptr, len, slice_bytes);
+            let _ = (h, label, ptr, len, slice_bytes, owner);
             Ok(None)
         }
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -70,8 +73,8 @@ impl ImportedMemory {
             if plan.len() as u64 > h.max_slices as u64 {
                 return Ok(None);
             }
-            let Some((buffers, raw)) = vk::import(gpu, label, ptr, &plan)? else { return Ok(None) };
-            Ok(Some(ImportedMemory { len, slice_bytes, buffers, gpu: Arc::clone(gpu), raw }))
+            let Some(buffers) = vk::import(gpu, label, ptr, &plan, Arc::new(owner))? else { return Ok(None) };
+            Ok(Some(ImportedMemory { len, slice_bytes, buffers, gpu: Arc::clone(gpu) }))
         }
     }
 
@@ -123,13 +126,10 @@ impl ImportedMemory {
 
 impl Drop for ImportedMemory {
     fn drop(&mut self) {
-        // wgpu releases a buffer once the GPU is done with it; the memory must outlive that.
+        // Bind groups may outlive us: let go once the GPU is done, not when they do.
         for b in &self.buffers {
             b.destroy();
         }
-        let _ = self.gpu.wait(None);
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        self.raw.free();
     }
 }
 
@@ -142,16 +142,18 @@ mod vk {
     use super::Gpu;
 
     /// The Vulkan objects behind the slices. Never maps: the memory is the caller's.
-    pub struct Raw {
+    struct Raw<O> {
         device: ash::Device,
         buffers: Vec<vk::Buffer>,
         memories: Vec<vk::DeviceMemory>,
+        _owner: Arc<O>,
     }
 
-    impl Raw {
-        /// Free the memory; buffers wgpu did not take over are destroyed first.
-        pub fn free(&mut self) {
-            // SAFETY: made on this device, and the GPU is idle (drop) or never used them (error path).
+    impl<O> Drop for Raw<O> {
+        /// Buffers before the memory they are bound to, and the owner last.
+        fn drop(&mut self) {
+            // SAFETY: made on this device, and no submitted work reaches them: wgpu has dropped the
+            // buffer that holds this, or the import failed before making one.
             unsafe {
                 for b in self.buffers.drain(..) {
                     self.device.destroy_buffer(b, None);
@@ -163,18 +165,12 @@ mod vk {
         }
     }
 
-    impl Drop for Raw {
-        fn drop(&mut self) {
-            self.free();
-        }
-    }
-
     /// One buffer per `(offset, size)` of the plan over `ptr`, bound to imported host memory.
     /// `Ok(None)` when not Vulkan or no host-coherent memory type fits a slice.
     ///
     /// # Safety
     /// `ptr` and the plan satisfy `ImportedMemory::with_slice_bytes`'s checks and contract.
-    pub unsafe fn import(gpu: &Arc<Gpu>, label: &str, ptr: *mut u8, plan: &[(u64, u64)]) -> Result<Option<(Vec<wgpu::Buffer>, Raw)>, String> {
+    pub unsafe fn import<O: Send + Sync + 'static>(gpu: &Arc<Gpu>, label: &str, ptr: *mut u8, plan: &[(u64, u64)], owner: Arc<O>) -> Result<Option<Vec<wgpu::Buffer>>, String> {
         let Some(hal) = gpu.device.as_hal::<wgpu::hal::api::Vulkan>() else { return Ok(None) };
         let device = hal.raw_device().clone();
         let instance = hal.shared_instance().raw_instance();
@@ -184,10 +180,12 @@ mod vk {
 
         let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let mut raw = Raw { device: device.clone(), buffers: Vec::new(), memories: Vec::new() };
+        // A slice's buffer and memory, which its wgpu buffer owns; slices share the owner.
+        let mut slices = Vec::with_capacity(plan.len());
         let err = |what: &str, e: vk::Result| format!("{label}: {what}: {e}");
         for &(offset, size) in plan {
             let p = ptr.add(offset as usize);
+            let mut raw = Raw { device: device.clone(), buffers: Vec::new(), memories: Vec::new(), _owner: Arc::clone(&owner) };
             let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
             (host.fp().get_memory_host_pointer_properties_ext)(device.handle(), handle, p as *const _, &mut hp)
                 .result()
@@ -214,14 +212,14 @@ mod vk {
             let memory = device.allocate_memory(&alloc, None).map_err(|e| err("import memory", e))?;
             raw.memories.push(memory);
             device.bind_buffer_memory(buffer, memory, 0).map_err(|e| err("bind buffer", e))?;
+            slices.push((buffer, size, raw));
         }
-        // wgpu owns each buffer from here, and frees it when it is destroyed.
-        let buffers = std::mem::take(&mut raw.buffers)
+        // wgpu drops each buffer once no submitted work reaches it, which frees its slice.
+        let buffers = slices
             .into_iter()
-            .zip(plan)
-            .map(|(b, &(_, size))| {
+            .map(|(b, size, raw)| {
                 gpu.device.create_buffer_from_hal::<wgpu::hal::api::Vulkan>(
-                    wgpu::hal::vulkan::Buffer::from_raw(b),
+                    wgpu::hal::vulkan::Buffer::from_raw_externally_owned(b, Box::new(move || drop(raw))),
                     &wgpu::BufferDescriptor {
                         label: Some(label),
                         size,
@@ -231,7 +229,7 @@ mod vk {
                 )
             })
             .collect();
-        Ok(Some((buffers, raw)))
+        Ok(Some(buffers))
     }
 }
 
@@ -269,6 +267,10 @@ mod tests {
 
     /// A zeroed, 4096-aligned allocation.
     struct Aligned(*mut u8, std::alloc::Layout);
+
+    // SAFETY: plain memory, freed on whichever thread drops it.
+    unsafe impl Send for Aligned {}
+    unsafe impl Sync for Aligned {}
 
     impl Aligned {
         fn new(len: usize) -> Aligned {
@@ -310,7 +312,7 @@ mod tests {
         let want = host.to_vec();
         {
             // SAFETY: the allocation outlives the import, which drops at the end of this block.
-            let Some(imp) = (unsafe { ImportedMemory::with_slice_bytes(&gpu, "test", mem.0, len as u64, 64 * KIB) }).unwrap() else {
+            let Some(imp) = (unsafe { ImportedMemory::with_slice_bytes(&gpu, "test", mem.0, len as u64, 64 * KIB, ()) }).unwrap() else {
                 eprintln!("skipped: no coherent memory for host pointers on {}", gpu.caps);
                 return;
             };
@@ -326,6 +328,57 @@ mod tests {
         assert_eq!(host, &want[..]);
     }
 
+    /// A stuck kernel keeps imported memory past its drop, and after the fault it causes, later work holds none.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn imported_memory_is_released_only_when_the_work_on_it_finishes() {
+        use crate::wgpu::device::import_tests::Held;
+        let Some(gpu) = importing_gpu() else { return };
+        let len = 64 * KIB;
+        let mem = Arc::new(Aligned::new(len as usize));
+        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl("@group(0) @binding(0) var<storage, read_write> m: array<u32>; @compute @workgroup_size(1) fn main() { m[0] = 1u; }".into()),
+        });
+        let pipe = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: None, compilation_options: Default::default(), cache: None });
+        // Import, run the kernel on it and drop the import.
+        let run = || {
+            // SAFETY: `mem` is the owner.
+            let imp = unsafe { ImportedMemory::new(&gpu, "held", mem.0, len, Arc::clone(&mem)) }.unwrap()?;
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: imp.buffers()[0].as_entire_binding() }],
+            });
+            let mut enc = gpu.encoder("kernel");
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipe);
+                crate::wgpu::set_bind_group(&mut pass, 0, &group);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            gpu.submit(enc);
+            Some(())
+        };
+        // A submission before the hold, for the failed device to hand out again.
+        let Some(()) = run() else { return };
+        gpu.wait(None).unwrap();
+        assert_eq!(Arc::strong_count(&mem), 1);
+        let Some(held) = Held::new(&gpu) else { return };
+        run().unwrap();
+        gpu.fail("stalled");
+        gpu.poll();
+        assert_eq!(Arc::strong_count(&mem), 2, "released while the kernel could still run");
+        for _ in 0..8 {
+            run().unwrap();
+        }
+        gpu.poll();
+        assert_eq!(Arc::strong_count(&mem), 2, "a failed device holds no more");
+        held.release();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(Arc::strong_count(&mem), 1, "released once the work finished");
+    }
+
     #[test]
     fn bad_arguments_are_errors_and_missing_support_is_none() {
         let mem = Aligned::new(64 * KIB as usize);
@@ -333,15 +386,15 @@ mod tests {
             let h = gpu.caps.host_import.unwrap();
             // SAFETY: every call below fails its argument check before the pointer is used.
             unsafe {
-                assert!(ImportedMemory::new(&gpu, "test", mem.0.add(1), 4 * KIB).is_err());
-                assert!(ImportedMemory::new(&gpu, "test", mem.0, 0).is_err());
-                assert!(ImportedMemory::new(&gpu, "test", mem.0, MAX_LEN + h.alignment).is_err());
-                assert!(ImportedMemory::with_slice_bytes(&gpu, "test", mem.0, 64 * KIB, 3 * 4 * KIB).is_err());
-                assert!(ImportedMemory::with_slice_bytes(&gpu, "test", mem.0, 64 * KIB, h.slice_bytes * 2).is_err());
+                assert!(ImportedMemory::new(&gpu, "test", mem.0.add(1), 4 * KIB, ()).is_err());
+                assert!(ImportedMemory::new(&gpu, "test", mem.0, 0, ()).is_err());
+                assert!(ImportedMemory::new(&gpu, "test", mem.0, MAX_LEN + h.alignment, ()).is_err());
+                assert!(ImportedMemory::with_slice_bytes(&gpu, "test", mem.0, 64 * KIB, 3 * 4 * KIB, ()).is_err());
+                assert!(ImportedMemory::with_slice_bytes(&gpu, "test", mem.0, 64 * KIB, h.slice_bytes * 2, ()).is_err());
             }
         }
         let Some(gpu) = gpu(GpuOptions { host_import: false, ..GpuOptions::default() }) else { return };
         // SAFETY: with import off the pointer is never touched.
-        assert!(unsafe { ImportedMemory::new(&gpu, "test", mem.0, 64 * KIB) }.unwrap().is_none());
+        assert!(unsafe { ImportedMemory::new(&gpu, "test", mem.0, 64 * KIB, ()) }.unwrap().is_none());
     }
 }

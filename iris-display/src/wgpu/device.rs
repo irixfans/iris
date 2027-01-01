@@ -2,7 +2,7 @@
 //! raster kernels need and the errors wgpu reports asynchronously.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 #[cfg(feature = "present")]
 use std::sync::OnceLock;
@@ -163,7 +163,10 @@ pub struct Gpu {
     readback: Arc<Readback>,
     /// Writes waiting for the next submission (`write`).
     uploads: Mutex<Uploads>,
-    upload_wait: Duration,
+    /// The longest a wait on the device may take before it faults.
+    wait_limit: Duration,
+    /// Held by every `Gpu` on the device, so the last one to drop knows it is.
+    last: Option<Arc<()>>,
     /// Held shared across each queue submission by every `Gpu` on the device,
     /// and exclusively by whatever must see the queue still (`quiet_submits`).
     submit_gate: Arc<RwLock<()>>,
@@ -252,16 +255,16 @@ struct Uploads {
     encoder: Option<wgpu::CommandEncoder>,
     /// Work for the end of the next submission (`Gpu::trail`).
     trailer: Option<wgpu::CommandBuffer>,
+    /// The last submission sent, which a failed device hands out again.
+    sent: Option<wgpu::SubmissionIndex>,
 }
 
 struct UploadSlot {
     buffer: wgpu::Buffer,
-    /// In host memory (`host::raw`): the mapping, which stays, and the
-    /// memory. Null and None for a wgpu-mapped slot (other backends), which
-    /// is unmapped while in flight and mapped again behind it.
+    /// In host memory (`host::raw`): the mapping, which stays as long as the
+    /// buffer. Null for a wgpu-mapped slot (other backends), which is
+    /// unmapped while in flight and mapped again behind it.
     ptr: *mut u8,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    raw: Option<super::host::vk::RawMemory>,
     /// Mapped and writable from `cursor` on.
     mapped: bool,
     cursor: u64,
@@ -285,14 +288,10 @@ impl UploadSlot {
     fn new(device: &wgpu::Device, i: usize) -> UploadSlot {
         let label = format!("upload ring {i}");
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Some((buffer, ptr, raw)) = super::host::raw(device, &label, UPLOAD_SLOT_BYTES, wgpu::BufferUsages::COPY_SRC) {
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            let _ = raw;
+        if let Some((buffer, ptr)) = super::host::raw(device, &label, UPLOAD_SLOT_BYTES, wgpu::BufferUsages::COPY_SRC) {
             return UploadSlot {
                 buffer,
                 ptr,
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                raw: Some(raw),
                 mapped: true,
                 cursor: 0,
                 used: false,
@@ -308,8 +307,6 @@ impl UploadSlot {
                 mapped_at_creation: true,
             }),
             ptr: std::ptr::null_mut(),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            raw: None,
             mapped: true,
             cursor: 0,
             used: false,
@@ -332,7 +329,7 @@ impl UploadSlot {
 
 impl Uploads {
     fn new() -> Uploads {
-        Uploads { slots: Vec::new(), cur: 0, encoder: None, trailer: None }
+        Uploads { slots: Vec::new(), cur: 0, encoder: None, trailer: None, sent: None }
     }
 
     /// Return the slot and offset for `len` bytes, or None if the device has failed.
@@ -380,16 +377,17 @@ impl Uploads {
     }
 }
 
-/// Wait for `submission` (all work with None) for up to ten minutes, warning every 30 s. A cold
-/// shader compile on a software rasteriser takes about 25 s, so a short deadline fails a slow device.
-fn wait_for(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) -> Result<(), wgpu::PollError> {
-    for slice in 1..=20 {
-        match device.poll(wgpu::PollType::Wait { submission_index: submission.clone(), timeout: Some(Duration::from_secs(30)) }) {
-            Err(wgpu::PollError::Timeout) => log::warn!("wgpu: still waiting for the GPU after {} s", 30 * slice),
+/// Wait for `submission` (all work with None) for up to `limit`, warning every 30 s.
+fn wait_for(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>, limit: Duration) -> Result<(), wgpu::PollError> {
+    let slice = Duration::from_secs(30);
+    let end = std::time::Instant::now() + limit;
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        match device.poll(wgpu::PollType::Wait { submission_index: submission.clone(), timeout: Some(left.min(slice)) }) {
+            Err(wgpu::PollError::Timeout) if left > slice => log::warn!("wgpu: still waiting for the GPU"),
             done => return done.map(|_| ()),
         }
     }
-    Err(wgpu::PollError::Timeout)
 }
 
 /// Poll, then sleep a little, until `done` or `timeout`; true when done. Polls at least once.
@@ -408,19 +406,86 @@ fn poll_until(timeout: Duration, mut poll: impl FnMut(), done: impl Fn() -> bool
     }
 }
 
+/// Devices dropped with work unfinished, each held by a thread until it finishes.
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+/// No device opens past this many, so a GPU that stays stuck cannot pile them up.
+const MAX_PARKED: usize = 4;
+/// How long a drop waits for running work before it hands the device to a thread.
+const DROP_GRACE: Duration = Duration::from_millis(100);
+
+/// The threads holding those devices, and the longest any of their waits may take.
+static TEARDOWNS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+static EXIT_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" {
+    fn atexit(f: extern "C" fn()) -> std::ffi::c_int;
+    fn fflush(stream: *mut std::ffi::c_void) -> std::ffi::c_int;
+    fn _exit(status: std::ffi::c_int) -> !;
+}
+
+/// exit() would tear the driver down under a thread still inside it, so wait for them. A GPU still
+/// stuck at the limit ends the process here with an error, before the driver's teardown.
+extern "C" fn finish_teardowns() {
+    let limit = Duration::from_millis(EXIT_LIMIT_MS.load(Ordering::SeqCst));
+    if !poll_until(limit, || {}, || TEARDOWNS.lock().iter().all(|t| t.is_finished())) {
+        log::error!("wgpu: a dropped device's work never finished; exiting with status 1");
+        // SAFETY: flushes C stdio and ends the process; nothing of ours runs after.
+        unsafe {
+            fflush(std::ptr::null_mut());
+            _exit(1);
+        }
+    }
+    for thread in TEARDOWNS.lock().drain(..) {
+        let _ = thread.join();
+    }
+}
+
+fn under_parked_cap(parked: usize) -> Result<(), String> {
+    if parked < MAX_PARKED {
+        return Ok(());
+    }
+    Err(format!("{parked} dropped devices still have unfinished work"))
+}
+
 impl Drop for Gpu {
-    /// The upload ring's host memory is ours to free, once the GPU is done
-    /// with it.
+    /// wgpu frees what submitted work reads once it finishes, but the last queue handle's drop waits
+    /// for that with no bound: a device with work still running is dropped by a thread of its own.
     fn drop(&mut self) {
-        if self.uploads.get_mut().slots.is_empty() {
+        if self.last.take().and_then(Arc::into_inner).is_none() {
             return;
         }
-        let _ = wait_for(&self.device, None);
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        for s in &mut self.uploads.get_mut().slots {
-            if let Some(raw) = s.raw.take() {
-                s.buffer.destroy();
-                raw.free();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        self.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
+        if poll_until(DROP_GRACE, || self.poll(), || done.load(Ordering::Acquire)) {
+            return;
+        }
+        log::warn!("wgpu: dropping a device with unfinished work; it is held until the work ends");
+        PARKED.fetch_add(1, Ordering::SeqCst);
+        EXIT_LIMIT_MS.fetch_max(self.wait_limit.as_millis() as u64, Ordering::SeqCst);
+        // Registered this late to run ahead of what the driver registered for its own teardown.
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        // SAFETY: `atexit` keeps the pointer of a function that lives as long as the program.
+        HOOK.call_once(|| unsafe {
+            atexit(finish_teardowns);
+        });
+        let (queue, device) = (self.queue.clone(), self.device.clone());
+        let spawned = std::thread::Builder::new().name("wgpu-teardown".into()).spawn(move || {
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            let opening = OPENING.lock();
+            drop((queue, device));
+            drop(opening);
+            PARKED.fetch_sub(1, Ordering::SeqCst);
+        });
+        match spawned {
+            Ok(thread) => {
+                let mut threads = TEARDOWNS.lock();
+                threads.retain(|t| !t.is_finished());
+                threads.push(thread);
+            }
+            Err(e) => {
+                log::error!("wgpu: no teardown thread, leaking the device: {e}");
+                std::mem::forget(self.queue.clone());
             }
         }
     }
@@ -479,6 +544,7 @@ impl Gpu {
         #[cfg(windows)]
         load_warp_override();
         let _opening = OPENING.lock();
+        under_parked_cap(PARKED.load(Ordering::SeqCst))?;
         let opts = &GpuOptions { software: software_opt_in(opts.software, std::env::var_os("SGI_GPU"))?, ..opts.clone() };
         let fatal: Arc<dyn Fn(&str) + Send + Sync> = Arc::from(fatal);
         // wgpu's own `WGPU_BACKEND` (a comma list: vulkan, metal, dx12, gl)
@@ -648,8 +714,8 @@ impl Gpu {
             host_import,
         };
         let uploads = Mutex::new(Uploads::new());
-        let upload_wait = upload_wait_limit(&info);
-        Ok(Arc::new(Gpu { _teardown_begin: TeardownBegin, _teardown_end: TeardownEnd, instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, upload_wait, submit_gate: Arc::default(), #[cfg(test)] host_visible_calls: Default::default(), #[cfg(test)] barriers_recorded: Default::default() }))
+        let wait_limit = wait_limit(&info);
+        Ok(Arc::new(Gpu { _teardown_begin: TeardownBegin, _teardown_end: TeardownEnd, instance, adapter, device, queue, caps, failure, readback: Arc::default(), uploads, wait_limit, last: Some(Arc::new(())), submit_gate: Arc::default(), #[cfg(test)] host_visible_calls: Default::default(), #[cfg(test)] barriers_recorded: Default::default() }))
     }
 
     /// The first asynchronous error, if any. Kernels that misbehave are
@@ -713,7 +779,8 @@ impl Gpu {
             failure: Arc::clone(&self.failure),
             readback: Arc::clone(&self.readback),
             uploads: Mutex::new(Uploads::new()),
-            upload_wait: self.upload_wait,
+            wait_limit: self.wait_limit,
+            last: self.last.clone(),
             submit_gate: Arc::clone(&self.submit_gate),
             #[cfg(test)]
             host_visible_calls: Default::default(),
@@ -781,10 +848,15 @@ impl Gpu {
         // An upload-only submission leaves it for the one that has the work.
         let tail = if encoder.is_some() { u.trailer.take() } else { None };
         let barrier = if host_visible { self.host_read_barrier() } else { None };
-        let index = {
-            let _going = self.submit_gate.read();
-            self.queue.submit(up.into_iter().chain(encoder.map(|e| e.finish())).chain(tail).chain(barrier))
+        // A handle on a failed device sends nothing after its last submission, so what it holds stops growing.
+        let index = match &u.sent {
+            Some(index) if self.failure.failed.load(Ordering::Acquire) => index.clone(),
+            _ => {
+                let _going = self.submit_gate.read();
+                self.queue.submit(up.into_iter().chain(encoder.map(|e| e.finish())).chain(tail).chain(barrier))
+            }
         };
+        u.sent = Some(index.clone());
         for s in &mut u.slots {
             if std::mem::take(&mut s.sent) {
                 let ready = Arc::clone(&s.ready);
@@ -848,7 +920,7 @@ impl Gpu {
     pub fn write(&self, target: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         let mut u = self.uploads.lock();
         for (i, piece) in bytes.chunks(UPLOAD_SLOT_BYTES as usize).enumerate() {
-            let Some((slot, at)) = u.reserve(self, piece.len() as u64, self.upload_wait) else { return };
+            let Some((slot, at)) = u.reserve(self, piece.len() as u64, self.wait_limit) else { return };
             let buffer = u.slots[slot].buffer.clone();
             u.slots[slot].store(at, piece);
             u.encoder(&self.device).copy_buffer_to_buffer(&buffer, at, target, offset + i as u64 * UPLOAD_SLOT_BYTES, piece.len() as u64);
@@ -865,7 +937,7 @@ impl Gpu {
         let mut y0 = 0;
         while y0 < height {
             let n = per_piece.min(height - y0);
-            let Some((slot, at)) = u.reserve(self, n as u64 * pitch, self.upload_wait) else { return };
+            let Some((slot, at)) = u.reserve(self, n as u64 * pitch, self.wait_limit) else { return };
             let buffer = u.slots[slot].buffer.clone();
             for r in 0..n as usize {
                 let src = &rows[(y0 as usize + r) * stride..][..width as usize];
@@ -883,7 +955,8 @@ impl Gpu {
     /// Block until `submission` has finished (or everything, with None).
     pub fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
                 crate::pf_scope!(crate::perfetto::events::WGPU_WAIT);
-        let waited = wait_for(&self.device, submission);
+        self.check()?;
+        let waited = wait_for(&self.device, submission, self.wait_limit);
         // wgpu cannot wait for a submission it refused (a pipeline that
         // failed to build, a lost device); the error that refused it is
         // the one to report.
@@ -1116,8 +1189,8 @@ fn is_software(info: &wgpu::AdapterInfo) -> bool {
     }
 }
 
-fn upload_wait_limit(info: &wgpu::AdapterInfo) -> Duration {
-    // A software driver can compile a shader on its first draw, ahead of this upload.
+fn wait_limit(info: &wgpu::AdapterInfo) -> Duration {
+    // A software driver can compile a shader on its first draw, ahead of the wait.
     Duration::from_secs(if is_software(info) { 300 } else { 30 })
 }
 
@@ -1241,6 +1314,202 @@ pub(crate) mod import_tests {
         assert_eq!(gpu.host_visible_submits(), 1);
     }
 
+    /// Holds the queue: the next submission waits for `release`. Lavapipe may block a second
+    /// submission in `vkQueueSubmit` meanwhile, so a test sends one.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) struct Held {
+        device: wgpu::Device,
+        semaphore: ash::vk::Semaphore,
+        released: AtomicBool,
+        /// NVIDIA's `vkDestroyDevice` on any device waits for the held work, so no test opens or
+        /// destroys one meanwhile. Last, to outlive the handle above.
+        _opening: parking_lot::ReentrantMutexGuard<'static, ()>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    impl Held {
+        /// None off Vulkan.
+        pub(crate) fn new(gpu: &Gpu) -> Option<Held> {
+            use ash::vk;
+            type Vulkan = wgpu::hal::api::Vulkan;
+            let opening = OPENING.lock();
+            // SAFETY: the raw handles are only used to make a semaphore and queue a wait on it.
+            unsafe {
+                let raw = gpu.device.as_hal::<Vulkan>()?.raw_device().clone();
+                let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+                let semaphore = raw.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None).unwrap();
+                gpu.queue.as_hal::<Vulkan>()?.add_wait_semaphore(semaphore, Some(1), vk::PipelineStageFlags::ALL_COMMANDS);
+                Some(Held { device: gpu.device.clone(), semaphore, released: AtomicBool::new(false), _opening: opening })
+            }
+        }
+
+        pub(crate) fn release(&self) {
+            if self.released.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let info = ash::vk::SemaphoreSignalInfo::default().semaphore(self.semaphore).value(1);
+            // SAFETY: a timeline semaphore of this device, signalled once.
+            unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>().unwrap().raw_device().signal_semaphore(&info).unwrap() };
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.release();
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            // SAFETY: nothing submitted waits on it any more.
+            unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>().unwrap().raw_device().destroy_semaphore(self.semaphore, None) };
+        }
+    }
+
+    /// Devices still held by a teardown thread; a test waits for none before the process exits.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn parked() -> usize {
+        PARKED.load(Ordering::SeqCst)
+    }
+
+    /// Wait up to 30 s for `done`, which a parked device's thread makes true.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn eventually(done: impl Fn() -> bool) {
+        assert!(poll_until(Duration::from_secs(30), || {}, done), "still not done");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn a_wait_on_a_stalled_queue_faults_within_its_limit() {
+        let Some(mut gpu) = gpu(GpuOptions::default()) else { return };
+        Arc::get_mut(&mut gpu).unwrap().wait_limit = Duration::from_millis(200);
+        let Some(held) = Held::new(&gpu) else { return };
+        let done = gpu.submit(gpu.encoder("held"));
+        let start = std::time::Instant::now();
+        let why = gpu.wait(Some(done)).unwrap_err();
+        assert!(why.starts_with("wait for GPU"), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        Arc::get_mut(&mut gpu).unwrap().wait_limit = Duration::from_secs(600);
+        let start = std::time::Instant::now();
+        assert_eq!(gpu.wait(None).unwrap_err(), why, "a failed device is not waited for");
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        held.release();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn a_stuck_device_drops_promptly_and_is_held_until_its_work_ends() {
+        let Some(gpu) = gpu(GpuOptions::default()) else { return };
+        let target = gpu.buffer("target", 64, wgpu::BufferUsages::COPY_DST);
+        let Some(held) = Held::new(&gpu) else { return };
+        // The upload ring's memory is read by this submission.
+        gpu.write(&target, 0, &[0; 64]);
+        gpu.submit(gpu.encoder("held"));
+        let start = std::time::Instant::now();
+        drop(gpu);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(PARKED.load(Ordering::SeqCst) > 0, "the device is not held");
+        drop(held);
+        eventually(|| PARKED.load(Ordering::SeqCst) == 0);
+    }
+
+    /// Run by the two tests below in a process of its own, since it ends by exiting.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    #[ignore = "run in a process of its own by the exit tests"]
+    fn exit_child() {
+        let Some(case) = std::env::var_os("IRIS_TEST_EXIT") else { return };
+        let Some(mut gpu) = gpu(GpuOptions::default()) else { return };
+        if case == "stuck" {
+            Arc::get_mut(&mut gpu).unwrap().wait_limit = Duration::from_millis(200);
+            let Some(_never_released) = Held::new(&gpu) else { return };
+            gpu.submit(gpu.encoder("held"));
+            drop(gpu);
+            println!("parked {}", parked());
+            std::process::exit(0);
+        }
+        let src = "@group(0) @binding(0) var<storage, read_write> m: array<u32>;
+            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                var x = id.x; for (var i = 0u; i < 1000000u; i++) { x = x * 1664525u + 1013904223u; } m[id.x % 64u] = x; }";
+        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let pipe = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: None, compilation_options: Default::default(), cache: None });
+        let buf = gpu.buffer("m", 256, wgpu::BufferUsages::STORAGE);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipe.get_bind_group_layout(0), entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }] });
+        let run = |groups| {
+            let mut enc = gpu.encoder("long");
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipe);
+            crate::wgpu::set_bind_group(&mut pass, 0, &group);
+            pass.dispatch_workgroups(groups, 1, 1);
+            drop(pass);
+            gpu.submit(enc)
+        };
+        // Size a submission to this adapter, then leave a few of them running.
+        let mut groups = 1;
+        loop {
+            let start = std::time::Instant::now();
+            gpu.wait(Some(run(groups))).unwrap();
+            if start.elapsed() >= Duration::from_millis(200) || groups >= 32768 {
+                break;
+            }
+            groups *= 2;
+        }
+        for _ in 0..5 {
+            run(groups);
+        }
+        drop((buf, group, pipe, module));
+        drop(gpu);
+        println!("parked {}", parked());
+        std::process::exit(0);
+    }
+
+    /// `exit_child`'s exit code, having parked its device; None when it skipped.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn run_exit_child(case: &str) -> Option<Option<i32>> {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "wgpu::device::import_tests::exit_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env("IRIS_TEST_EXIT", case)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(120);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > end {
+                child.kill().unwrap();
+                panic!("the {case} child hung in exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        if !said.contains("parked ") {
+            assert!(out.status.success(), "{:?}: {said}", out.status);
+            eprintln!("skipped: the {case} child could not hold a submission");
+            return None;
+        }
+        assert!(said.contains("parked 1"), "the device was not held: {said}");
+        Some(out.status.code())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn exit_with_a_dropped_device_still_working_is_clean() {
+        if let Some(code) = run_exit_child("working") {
+            assert_eq!(code, Some(0));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn exit_with_a_stuck_device_ends_with_an_error() {
+        if let Some(code) = run_exit_child("stuck") {
+            assert_eq!(code, Some(1));
+        }
+    }
+
+    #[test]
+    fn parked_devices_refuse_new_opens_at_the_cap() {
+        assert!(under_parked_cap(MAX_PARKED - 1).is_ok());
+        assert!(under_parked_cap(MAX_PARKED).unwrap_err().contains("unfinished work"));
+    }
+
     fn mark_upload_slots_in_flight(gpu: &Gpu, uploads: &mut Uploads) {
         uploads.reserve(gpu, 4, Duration::ZERO).unwrap();
         for slot in &mut uploads.slots {
@@ -1257,7 +1526,7 @@ pub(crate) mod import_tests {
         let ready = Arc::clone(&uploads.slots[0].ready);
         gpu.on_done(move || ready.store(true, Ordering::Release));
 
-        assert_eq!(uploads.reserve(&gpu, 4, gpu.upload_wait), Some((0, 0)));
+        assert_eq!(uploads.reserve(&gpu, 4, gpu.wait_limit), Some((0, 0)));
         assert_eq!(uploads.slots.len(), UPLOAD_SLOTS);
     }
 
@@ -1516,10 +1785,10 @@ mod policy_tests {
     }
 
     #[test]
-    fn software_adapters_get_a_longer_upload_wait() {
-        assert_eq!(upload_wait_limit(&info("llvmpipe", wgpu::DeviceType::Cpu)), Duration::from_secs(300));
-        assert_eq!(upload_wait_limit(&info("Microsoft Basic Render Driver", wgpu::DeviceType::Other)), Duration::from_secs(300));
-        assert_eq!(upload_wait_limit(&info("NVIDIA RTX 4090", wgpu::DeviceType::DiscreteGpu)), Duration::from_secs(30));
+    fn software_adapters_get_a_longer_wait() {
+        assert_eq!(wait_limit(&info("llvmpipe", wgpu::DeviceType::Cpu)), Duration::from_secs(300));
+        assert_eq!(wait_limit(&info("Microsoft Basic Render Driver", wgpu::DeviceType::Other)), Duration::from_secs(300));
+        assert_eq!(wait_limit(&info("NVIDIA RTX 4090", wgpu::DeviceType::DiscreteGpu)), Duration::from_secs(30));
     }
 
     #[test]

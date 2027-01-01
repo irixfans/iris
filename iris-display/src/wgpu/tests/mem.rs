@@ -207,7 +207,7 @@ fn run_probe_imported(gpu: &Arc<Gpu>, big: bool) -> Option<Probed> {
         host.set_word(i, w);
     }
     // SAFETY: `host` is declared before `imp`, so it outlives the import.
-    let imp = unsafe { ImportedMemory::with_slice_bytes(gpu, "mem probe", host.ptr, len, slice) }.unwrap_or_else(|e| panic!("{e}"));
+    let imp = unsafe { ImportedMemory::with_slice_bytes(gpu, "mem probe", host.ptr, len, slice, ()) }.unwrap_or_else(|e| panic!("{e}"));
     let Some(imp) = imp else {
         skip(&format!("no coherent memory for host pointers on {}", gpu.caps));
         return None;

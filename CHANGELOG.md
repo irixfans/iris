@@ -11,6 +11,13 @@ history; author dates can differ after rebases or cherry-picks. Historical
 feature names describe the build at the time, not flags to use today. Commit
 hashes are given where a change is easiest to understand by reading the commit.
 
+## January 2027
+
+### Graphics
+
+- GPU raster: a hung GPU stops the machine within 30 seconds (five minutes on a software adapter) instead of freezing it
+  for ten minutes.
+
 ## December 2026
 
 ### Machines
