@@ -952,6 +952,11 @@ impl Gpu {
         }
     }
 
+    /// The longest a wait on this adapter may take, for a caller that waits on its own.
+    pub fn wait_limit(&self) -> Duration {
+        self.wait_limit
+    }
+
     /// Block until `submission` has finished (or everything, with None).
     pub fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), String> {
                 crate::pf_scope!(crate::perfetto::events::WGPU_WAIT);
