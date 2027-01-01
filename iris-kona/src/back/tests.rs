@@ -665,6 +665,9 @@ fn a_push_of_attributes_posts_its_completion_on_every_path() {
         r.send(b, Job::Command { grammar: Grammar::Gl, selector, args, packed: 0, handled: false });
     };
     let words = |r: &Rig| (r.ram.word(RETURN_PAGE), r.ram.bytes(RETURN_PAGE + 4, 4));
+    // A pop on an empty stack is an underflow.
+    gl_token(&mut b, &mut r, POP_ATTRIBUTE_STACK, &[0]);
+    assert_eq!(std::mem::take(&mut b.contexts.select(Some(0)).gl.error), 0x504);
     // The list bit alone: nothing is read back, and the client still waits.
     gl_token(&mut b, &mut r, PUSH_ATTRIBUTE_STACK, &[0x20000]);
     assert_eq!(words(&r), (1, vec![0; 4]));
@@ -1723,6 +1726,41 @@ fn a_smoothed_point_covers_by_its_disc() {
     let sum: u32 = (-2..=2).flat_map(|dy| (-2..=2).map(move |dx| (dx, dy))).map(|(dx, dy)| a(dx, dy)).sum();
     let area = std::f32::consts::PI * 1.5 * 1.5;
     assert!((sum as f32 / 255.0 - area).abs() < 0.2, "coverage sums to {} against the disc's {area}", sum as f32 / 255.0);
+}
+
+/// The client does not resend what a pop restores, so a stipple enabled inside a push ends at it.
+#[test]
+fn a_pop_of_attributes_restores_the_line_stipple() {
+    use crate::defs::gl::{LINE_SMOOTH, LINE_STIPPLE};
+    // The enable and line bits of the mask, each alone.
+    for mask in [0x2000, 0x4] {
+        let mut b = gl_window();
+        command(&mut b, Grammar::Gl, PUSH_ATTRIBUTE_STACK, &[mask]);
+        command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[LINE_STIPPLE]);
+        command(&mut b, Grammar::Gl, SET_LINE_STIPPLE, &[1, 0x00ff]);
+        vertices(&mut b, BEGIN_PRIMITIVE_INDEPENDENT_LINES, &[(10.5, 10.5), (40.5, 10.5)]);
+        command(&mut b, Grammar::Gl, POP_ATTRIBUTE_STACK, &[0]);
+        vertices(&mut b, BEGIN_PRIMITIVE_INDEPENDENT_LINES, &[(10.5, 20.5), (40.5, 20.5)]);
+        let solid = lit_pixels(&mut b).iter().filter(|p| p.1 != 10).count();
+        assert_eq!(solid, 30, "mask {mask:#x}");
+    }
+    // Nested pushes: each pop restores what its own mask covers.
+    let mut b = gl_window();
+    let line = |b: &mut KonaBackend| {
+        let r = &b.contexts.select(None).gl.raster;
+        (r.line_stipple_on, r.line_smooth, r.line_width, r.line_stipple)
+    };
+    command(&mut b, Grammar::Gl, PUSH_ATTRIBUTE_STACK, &[0x4]);
+    command(&mut b, Grammar::Gl, SET_LINE_WIDTH, &[3.0f32.to_bits(), 0]);
+    command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[LINE_SMOOTH]);
+    command(&mut b, Grammar::Gl, PUSH_ATTRIBUTE_STACK, &[0x2000]);
+    command(&mut b, Grammar::Gl, DISABLE_CAPABILITY, &[LINE_SMOOTH]);
+    command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[LINE_STIPPLE]);
+    command(&mut b, Grammar::Gl, SET_LINE_STIPPLE, &[2, 0x00ff]);
+    command(&mut b, Grammar::Gl, POP_ATTRIBUTE_STACK, &[0]);
+    assert_eq!(line(&mut b), (false, true, 3.0, (2, 0x00ff)), "the enables only");
+    command(&mut b, Grammar::Gl, POP_ATTRIBUTE_STACK, &[0]);
+    assert_eq!(line(&mut b), (false, false, 1.0, (1, 0xffff)));
 }
 
 /// The line stipple indexes its 16-bit pattern by the distance along the line over

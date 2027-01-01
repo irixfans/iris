@@ -47,7 +47,7 @@
 //!   model cap). Output past the buffer the client gave sets the overflow flag in the completion's
 //!   status.
 
-use super::state::Gl;
+use super::state::{Gl, SavedLine};
 use crate::defs::*;
 use crate::stream::Stream;
 use std::collections::BTreeMap;
@@ -396,6 +396,9 @@ const STACK_OVERFLOW: u32 = 0x503;
 /// The mask bits the pipe's handler does not test: the evaluator bit and the list bit. Every other
 /// bit is tested and some send data to the host.
 const MASK_UNTESTED: u32 = 0x10000 | 0x20000;
+/// `GL_LINE_BIT` and `GL_ENABLE_BIT`.
+const LINE_BIT: u32 = 0x4;
+const ENABLE_BIT: u32 = 0x2000;
 
 /// A push-attributes token (0xc9). The pipe opens a read-back before it looks at the mask and closes it
 /// on every path, a push onto a full stack included, and the close writes the completion word, so every
@@ -412,16 +415,33 @@ pub fn push_attributes(gl: &mut Gl, c: &mut Counts, mask: u32) -> Vec<u32> {
             gl.error = STACK_OVERFLOW;
         }
     } else {
+        let r = &gl.raster;
+        gl.attrib_line[gl.attrib_depth as usize] = SavedLine { mask, smooth: r.line_smooth, stipple_on: r.line_stipple_on, stipple: r.line_stipple, width: r.line_width };
         gl.attrib_depth += 1;
     }
     Vec::new()
 }
 
-/// A pop-attributes token (0xc8). Nothing is known to wait on it, so nothing is posted; the depth
-/// only keeps a later push honest about a full stack.
+/// A pop-attributes token (0xc8); nothing is posted. The pipe puts the saved state back and the
+/// client does not resend it. Only the line state is modelled.
 pub fn pop_attributes(gl: &mut Gl, c: &mut Counts) {
     c.pops += 1;
-    gl.attrib_depth = gl.attrib_depth.saturating_sub(1);
+    let Some(depth) = gl.attrib_depth.checked_sub(1) else {
+        if gl.error == 0 {
+            gl.error = gl::STACK_UNDERFLOW;
+        }
+        return;
+    };
+    gl.attrib_depth = depth;
+    let s = gl.attrib_line[depth as usize];
+    let r = &mut gl.raster;
+    if s.mask & (LINE_BIT | ENABLE_BIT) != 0 {
+        (r.line_smooth, r.line_stipple_on) = (s.smooth, s.stipple_on);
+    }
+    if s.mask & LINE_BIT != 0 {
+        (r.line_stipple, r.line_width) = (s.stipple, s.width);
+    }
+    gl.dirty = true;
 }
 
 fn floats(v: &[f32]) -> Vec<u32> {

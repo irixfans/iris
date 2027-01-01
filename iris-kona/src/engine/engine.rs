@@ -62,8 +62,8 @@ use crate::SharedGpu;
 /// the next frame; 4 keeps the credits held and parked by source; 5 whether the display option board's
 /// channel exists; 6 the registers the adaptor reset writes; 7 the display-bus words written; 8 the pixel depth,
 /// the frame-buffer set-up's depth and the histogram state, which sit mid-stream; 9 the TVO's phase, blank and monitor
-/// state. A load takes 8 and 9 only: earlier states misparse, and a state loads only into the build that saved it.
-pub const STATE_VERSION: u32 = 9;
+/// state; 10 the attribute stack's saved line state, mid-stream. A load takes 10 only: earlier states misparse.
+pub const STATE_VERSION: u32 = 10;
 
 /// Stores `quiesce` and `wait_idle` run between looks at the clock.
 const SLICE: usize = 1 << 12;
@@ -1672,8 +1672,8 @@ impl<M: HostMem> BoardEngine for KonaEngine<M> {
         if !(1..=STATE_VERSION).contains(&meta.version) {
             return Err(bad(format!("state version {} is not 1 to {STATE_VERSION}", meta.version)));
         }
-        if meta.version < 8 {
-            return Err(bad(format!("state version {} predates the pixel depth and histogram state of version 8 and cannot be loaded", meta.version)));
+        if meta.version < 10 {
+            return Err(bad(format!("state version {} predates the saved line state of version 10 and cannot be loaded", meta.version)));
         }
         let open = meta.version >= 2;
         let swaps = meta.version >= 3;
