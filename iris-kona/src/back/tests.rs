@@ -1537,6 +1537,33 @@ fn a_smoothed_point_covers_by_its_disc() {
     assert!((sum as f32 / 255.0 - area).abs() < 0.2, "coverage sums to {} against the disc's {area}", sum as f32 / 255.0);
 }
 
+/// The client does not resend what a pop restores, so a stipple enabled inside a push ends at it.
+#[test]
+fn a_pop_of_attributes_restores_the_line_stipple() {
+    use crate::defs::gl::LINE_STIPPLE;
+    // The enable and line bits of the mask, each alone.
+    for mask in [0x2000, 0x4] {
+        let mut b = gl_window();
+        command(&mut b, Grammar::Gl, PUSH_ATTRIBUTE_STACK, &[mask]);
+        command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[LINE_STIPPLE]);
+        command(&mut b, Grammar::Gl, SET_LINE_STIPPLE, &[1, 0x00ff]);
+        vertices(&mut b, BEGIN_PRIMITIVE_INDEPENDENT_LINES, &[(10.5, 10.5), (40.5, 10.5)]);
+        command(&mut b, Grammar::Gl, POP_ATTRIBUTE_STACK, &[0]);
+        vertices(&mut b, BEGIN_PRIMITIVE_INDEPENDENT_LINES, &[(10.5, 20.5), (40.5, 20.5)]);
+        let solid = lit_pixels(&mut b).iter().filter(|p| p.1 != 10).count();
+        assert_eq!(solid, 30, "mask {mask:#x}");
+    }
+    // The line bit also brings back the pattern.
+    let mut b = gl_window();
+    command(&mut b, Grammar::Gl, ENABLE_CAPABILITY, &[LINE_STIPPLE]);
+    command(&mut b, Grammar::Gl, SET_LINE_STIPPLE, &[1, 0x00ff]);
+    command(&mut b, Grammar::Gl, PUSH_ATTRIBUTE_STACK, &[0x4]);
+    command(&mut b, Grammar::Gl, SET_LINE_STIPPLE, &[1, 0x0000]);
+    command(&mut b, Grammar::Gl, POP_ATTRIBUTE_STACK, &[0]);
+    vertices(&mut b, BEGIN_PRIMITIVE_INDEPENDENT_LINES, &[(10.5, 20.5), (40.5, 20.5)]);
+    assert_eq!(lit_pixels(&mut b).len(), 15, "the saved pattern, not the empty one");
+}
+
 /// The line stipple indexes its 16-bit pattern by the distance along the line over
 /// the repeat count; the polygon stipple, 32 x 32 bits, by window position.
 #[test]
