@@ -809,6 +809,25 @@ fn a_copy_past_the_gpu_scratch_runs_on_the_cpu() {
     assert!(!copy_fits(MAX_DIM, MAX_DIM));
 }
 
+/// Flint copies its window front to back after each swap, with the same
+/// words whichever buffer shows (traced): word 2 names the B field, word 7
+/// the A field, and the drawing mask says which one is written.
+#[test]
+fn a_gl_copy_to_the_back_follows_the_drawing_mask_once_the_window_has_swapped() {
+    let (mut s, _) = window();
+    for shown in [0u32, 1] {
+        let (front, back) = (shown, 1 - shown);
+        let word = 0x1100_00ff + (shown << 16);
+        s.front.lock().displayed_buffer = shown;
+        s.gpu_sync();
+        screen_field(&s, front).store_word(30, 40, word);
+        s.draw_mask = [1, 4][back as usize];
+        copy_block(&mut s, [0x3000_0019, 40 << 16 | 30, 0x0050_2050, 1 << 16 | 1, 0x9263_3042, 0x3000_0010, 40 << 16 | 30, 0xf863_204b]);
+        assert_eq!(pixel(&s, back, 30, 40), word, "buffer {front} to {back}");
+        assert_eq!(pixel(&s, front, 30, 40), word, "buffer {front} is kept");
+    }
+}
+
 /// TyrQuake's water and lava: it draws the warped liquid into its
 /// 10:10:10:2 window and copies it into the liquid's 8:8:8:8 texture
 /// (glCopyTexSubImage). The copy's source format byte 0x02 names the
@@ -1002,8 +1021,8 @@ fn an_overlay_copy_is_clipped_to_the_plane_at_both_ends() {
 
 /// A scratch image copies to the draw drawable and back: the path the
 /// library takes for the signed types, and for read-back conversions. Into
-/// the window the copy writes the field its word 2 names (2: the back field,
-/// bytes 4-7, buffer 1).
+/// the window, under the back buffer's mask, the copy writes the field its
+/// word 2 names (2: the back field, bytes 4-7, buffer 1).
 #[test]
 fn a_gl_copy_moves_pixels_between_scratch_memory_and_the_drawables() {
     let (mut s, _) = window();
@@ -1011,6 +1030,7 @@ fn a_gl_copy_moves_pixels_between_scratch_memory_and_the_drawables() {
     for x in 0..3 {
         scratch8(&s, base).store_word(x, 0, 0x8000_0000 | (x as u32) << 8 | 0xff);
     }
+    s.draw_mask = 4;
     copy_block(&mut s, [base, 0, 0x0050_2020, 1 << 16 | 3, 0x8002_500b, 0x3000_0010, 20 << 16 | 50, 0x3863_204b]);
     for x in 0..3 {
         assert_eq!(pixel(&s, 1, 50 + x, 20), 0x8000_0000 | (x as u32) << 8 | 0xff);
@@ -1098,6 +1118,7 @@ fn a_signed_type_copy_lists_rows_bottom_first_and_applies_the_signed_pass() {
     let base = 0x16b000;
     scratch8(&s, base).store_word(0, 0, 0x91ec_47a2);
     scratch8(&s, base).store_word(0, 1, 0x0560_bb16);
+    s.draw_mask = 4;
 
     // Identity filter first: raw bytes, only the rows move.
     copy_block(&mut s, [base, 0, 0x0050_2020, 2 << 16 | 1, 0x8002_500b, 0x3000_0010, 20 << 16 | 50, 0x3863_204b]);

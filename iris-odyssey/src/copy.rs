@@ -13,24 +13,25 @@
 //! | 1 | | source x (15:0), y (31:16) |
 //! | 2 | 31 | destination front |
 //! | 2 | 27:16, 11:0 | destination and source stride, in tiles |
-//! | 2 | 15:12 | the destination field's offset |
+//! | 2 | 15:12 | the destination field's offset, B's in a drawable |
 //! | 3 | | width (15:0), height (31:16) |
 //! | 4 | 31, 27:24, 23:20 | source front, B and A field offsets |
 //! | 4 | 19:16, 15:13 | source pixel size and field size, 2 << code bytes |
 //! | 4 | 7:0 | the source field's code (7:3) and class (2:0) |
 //! | 5 | 28:0 | destination address; bit 28 with 0x10: the draw drawable |
 //! | 6 | | destination x, y |
-//! | 7 | 23:20 | another field offset, not used (see below) |
+//! | 7 | 23:20 | a drawable destination's A field offset |
 //! | 7 | 19:16, 15:13 | destination pixel size and field size |
 //!
 //! Field offsets count 2-byte units from the start of the pixel. For the
-//! source, word 4 bit 31 picks A (front) or B. The destination's field is
-//! word 2 bits 15:12, whatever word 2 bit 31 says (INFERRED from two traces
-//! that agree on nothing else): the X server's window moves copy a 16-byte
-//! pixel as two 8-byte halves, the second with bit 31 set, word 2 at 4 and
-//! word 7's bits 23:20 at 0; a glCopyPixels into the back buffer of a
-//! double-buffered 8:8:8:8 window has bit 31 clear, word 2 at 2 (the back
-//! field) and word 7 at 6 (the front field).
+//! source, word 4 bit 31 picks A (front) or B. A destination given by address
+//! takes word 2 bits 15:12 whatever word 2 bit 31 says (INFERRED): the X
+//! server's window moves copy a 16-byte pixel as two 8-byte halves, the second
+//! with bit 31 set, word 2 at 4 and word 7's bits 23:20 at 0. A drawable
+//! names both colour fields, and the drawing mask picks (INFERRED): Flint
+//! copies its double-buffered 8:8:8:8 window front to back after each swap
+//! with the same eight words, word 2 at 2 and word 7 at 6, under mask 4 when
+//! buffer 0 shows and mask 1 when buffer 1 does (traced).
 //! Before a copy the library points the pixel mode (block 0x017) at the
 //! destination, whose layout gives the destination's packing.
 //!
@@ -236,7 +237,7 @@ impl Board {
     pub fn copy_block(&mut self) {
         let c = CopyOperands::decode(&self.cmd.operand);
         let (w, h) = c.size();
-        let (src, dst) = (c.src(), c.dst());
+        let (src, mut dst) = (c.src(), c.dst());
 
         if w == 0 || h == 0 {
             return;
@@ -256,6 +257,11 @@ impl Board {
         // server's copies, which move it whole, under the masks.
         let mode = Format::decode(self.pixel_mode[2]);
         let layout = Layout::of(mode);
+        // A mask of both buffers, or of none, still writes the B field alone.
+        let paired = layout.front.at != layout.back.at && dst.at == layout.back.at;
+        if dst.drawable && paired && self.draw_buffers() == 1 {
+            dst.at = 2 * ((c.w[7] >> 20) & 0xf) as u8;
+        }
         let whole_wid = layout.front.codec == Codec::Byte && dst.at == 0 && dst.bytes == 2;
         let dst_codec = [layout.front, layout.back]
             .into_iter()
