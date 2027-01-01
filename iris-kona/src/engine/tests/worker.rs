@@ -254,9 +254,9 @@ fn polls_and_questions_do_not_wait_for_the_stream() {
     const GC: [u32; 13] = [0x5a000, 0x1ffe, 0xa5000, 0x1ffe, 0xf00fff, 0, 0x180c, 0x40001, 1, 6, 5, 1, 1];
     let (mut e, _) = pipe(true);
     kernel(&mut e, WINDOW_SYSTEM_GRAPHICS_CONTEXT_LOAD, &GC, A);
-    // Whole-screen boxes drawn on the worker's own thread: a second of work.
+    // Uncharged fills leave a backlog instead of limiting the caller to 32 queued stores.
     for _ in 0..1000 {
-        kernel(&mut e, FILL_BOXES_TWO_CORNERS, &[0, 1023 << 16 | 1279], A);
+        kernel(&mut e, FILL_BOXES_TWO_CORNERS, &[0, 1023 << 16 | 1279], U);
     }
     let t0 = Instant::now();
     for _ in 0..1000 {
